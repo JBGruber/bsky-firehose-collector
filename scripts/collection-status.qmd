@@ -1,0 +1,611 @@
+---
+title: Collection status
+author: Johannes B. Gruber
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+---
+
+# Introduction
+
+This report answers two questions about the Bluesky firehose collector: how much it collected per day, and whether it was actually watching while it happened.
+The second question is the reason the first one is worth asking, because a day with few deletions in it looks exactly like a day the collector was not running.
+
+The tables behind this report grow by millions of rows a day, so it follows two rules.
+Aggregate in the database rather than in R, because the counts are a few hundred numbers and the rows behind them are hundreds of millions.
+And never rescan history that can no longer change: the daily counts are cached, and a re-render only re-reads the tail that is still moving.
+Rendering this the first time is slow because it has to read the collection once, every render after that is quick however large the collection has grown.
+
+## Packages and custom functions
+
+Write which packages you use at the beginning so if a package is missing, the script fails early.
+
+```{r}
+#| include: false
+library("tidyverse")
+library("scales")
+library("glue")
+library("knitr")
+library("here")
+library("DBI")
+library("RPostgres")
+start <- Sys.time() # note start time for later
+```
+
+Paths are resolved from the project root with `here()` rather than relative to this file, because Quarto renders with the working directory set to `scripts/` while the `.env` file and the cache live one level up.
+
+```{r connection}
+if (exists("con")) {
+  DBI::dbDisconnect(con)
+}
+readRenviron(here(".env"))
+
+# the dbname, password etc are set in docker-compose.yml
+con <- dbConnect(
+  RPostgres::Postgres(),
+  dbname = "collector-db",
+  host = Sys.getenv("db_host", unset = "localhost"),
+  port = 5432,
+  user = "collector",
+  password = Sys.getenv("db_pw", unset = "collector"),
+  # every date in this report is a UTC date, whoever renders it and from where
+  timezone = "UTC",
+  # counts, ids and cursors are bigint; without this they arrive as integer64,
+  # which needs bit64 and does not survive most tidyverse verbs intact
+  bigint = "numeric"
+)
+```
+
+The cache is keyed by host.
+The toy collector on localhost and the real one on the server are different collections, and a cache shared between them would splice one into the other without ever looking wrong.
+
+```{r cache-location}
+cache_file <- here(
+  "data",
+  paste0(
+    "collection-status-",
+    gsub("[^A-Za-z0-9._-]", "_", Sys.getenv("db_host", unset = "localhost")),
+    ".rds"
+  )
+)
+```
+
+`eventIndexedAt()` in `src/util/common.ts` clamps an event's timestamp to at most 14 days old, so no row can ever land on a day more than 14 days behind the newest data, and a day older than that is final.
+That is the whole basis for caching, so this is deliberately the safe value rather than the fast one.
+When nothing has been replayed -- no gap in the window, no backfill -- `2` makes a re-render close to instant.
+After `node dist/backfill.js` has reconciled a spill file older than this, rebuild instead with `collection_daily(con, rebuild = TRUE)`.
+
+A refresh is skipped altogether when the cached counts are less than fifteen minutes old, so re-rendering to adjust a sentence costs nothing.
+Pass `max_cache_age = 0` to force one, and read the age off the table in the wrap-up to see which happened.
+
+```{r backdate-window}
+backdate_days <- 14
+```
+
+One statement rather than one per table, so the whole thing is a single round trip.
+Each branch restricts on its table's partition key, which prunes the scan to the month partitions the window touches.
+Note which column that is: `post`, `engagement` and `media` are partitioned on `indexedAt`, but the two deletion tables are partitioned on `deletedAt`, which is also the timestamp you want for them.
+`label` and `account_event` are not partitioned at all and have no index on `indexedAt`, so their branches are always a full scan; they are small enough for that not to matter, and a BRIN index on `label("indexedAt")` would fix it if it ever does.
+`at time zone 'UTC'` rather than a bare `::date` keeps the day boundaries the same no matter what the session timezone is.
+
+```{r daily-sql}
+daily_sql <- function(
+  from = NULL,
+  to = NULL,
+  tables = c("partitioned", "plain")
+) {
+  stamp <- function(x) {
+    paste0("'", format(as.POSIXct(x, tz = "UTC"), "%Y-%m-%d %H:%M:%S"), "+00'")
+  }
+  # an open bound on either side, so the first chunk of a full build also sweeps
+  # up anything sitting in a _default partition
+  win <- function(col) {
+    bounds <- c(
+      if (!is.null(from)) {
+        paste0('"', col, '" >= ', stamp(from), "::timestamptz")
+      },
+      if (!is.null(to)) paste0('"', col, '" < ', stamp(to), "::timestamptz")
+    )
+    if (length(bounds) == 0) "true" else paste(bounds, collapse = " and ")
+  }
+  by_indexed <- win("indexedAt")
+  by_deleted <- win("deletedAt")
+
+  # the five partitioned tables, which a bounded window prunes to a month
+  partitioned <- glue(
+    r"---(
+    select 'post' as metric,
+           case when "isEdit" then 'edit' else 'original' end as grp,
+           ("indexedAt" at time zone 'UTC')::date as date,
+           count(*) as n
+      from "post" where {by_indexed} group by 1, 2, 3
+    union all
+    select 'post_deletion', 'deletion',
+           ("deletedAt" at time zone 'UTC')::date, count(*)
+      from "post_deletion" where {by_deleted} group by 1, 2, 3
+    union all
+    select 'engagement',
+           case "type" when 1 then 'repost' when 2 then 'like'
+                       else "type"::text end,
+           ("indexedAt" at time zone 'UTC')::date, count(*)
+      from "engagement" where {by_indexed} group by 1, 2, 3
+    union all
+    -- which kind of engagement was withdrawn is in the uri's collection
+    -- segment, so this does not have to join back to engagement
+    select 'engagement_deletion',
+           case split_part(uri, '/', 4)
+                when 'app.bsky.feed.repost' then 'repost'
+                when 'app.bsky.feed.like' then 'like'
+                else 'other' end,
+           ("deletedAt" at time zone 'UTC')::date, count(*)
+      from "engagement_deletion" where {by_deleted} group by 1, 2, 3
+    union all
+    select 'media', "mediaType",
+           ("indexedAt" at time zone 'UTC')::date, count(*)
+      from "media" where {by_indexed} group by 1, 2, 3
+  )---"
+  )
+
+  # the two that are neither partitioned nor indexed on indexedAt, so every
+  # window costs the same full scan
+  plain <- glue(
+    r"---(
+    -- a label sits either on a post (at:// uri) or on a whole account (a bare
+    -- did), and neg marks the retraction of one rather than a new one
+    select case when uri like 'at://%' then 'label_post' else 'label_account' end as metric,
+           val || case when neg then ' (retracted)' else '' end as grp,
+           ("indexedAt" at time zone 'UTC')::date as date,
+           count(*) as n
+      from "label" where {by_indexed} group by 1, 2, 3
+    union all
+    -- an #account event carries a status only when something is wrong with the
+    -- account; the ones that reactivate it carry active = true and no status
+    select 'account_event',
+           coalesce(
+             nullif(status, ''),
+             case when "eventType" = 'account' and active then 'active'
+                  else "eventType" end
+           ),
+           ("indexedAt" at time zone 'UTC')::date, count(*)
+      from "account_event" where {by_indexed} group by 1, 2, 3
+  )---"
+  )
+
+  paste(
+    unlist(list(partitioned = partitioned, plain = plain)[tables]),
+    collapse = "\nunion all\n"
+  )
+}
+
+fetch_daily <- function(
+  con,
+  from = NULL,
+  to = NULL,
+  tables = c("partitioned", "plain")
+) {
+  dbGetQuery(con, daily_sql(from, to, tables)) |>
+    as_tibble() |>
+    mutate(date = as.Date(date))
+}
+```
+
+The months the collection spans are read off the partition names rather than from `min("indexedAt")`, which would be a full scan to answer a question the catalogue already knows.
+
+```{r partition-months}
+partition_months <- function(con) {
+  dbGetQuery(
+    con,
+    "
+    select to_date(right(c.relname, 6), 'YYYYMM') as month
+      from pg_class c
+      join pg_inherits i on i.inhrelid = c.oid
+     where i.inhparent = 'post'::regclass
+       and c.relname ~ '_[0-9]{6}$'
+     order by 1
+  "
+  )$month
+}
+```
+
+Daily counts come from the cache where the days are settled and from the database where they are not.
+The cache records how far it is complete rather than inferring it from the newest row it holds, so a build that is interrupted half way resumes from where it stopped instead of leaving a hole.
+
+```{r collection-daily}
+collection_daily <- function(
+  con,
+  cache = cache_file,
+  backdate_days = 14,
+  rebuild = FALSE,
+  max_cache_age = 15
+) {
+  cached <- if (!rebuild && file.exists(cache)) readRDS(cache) else NULL
+
+  # Re-rendering to fix a sentence should not rescan the collection. Rendering
+  # twice within the quarter hour is almost always an edit to the document
+  # rather than a question about newer numbers, and the wrap-up prints how old
+  # the counts are, so a skipped refresh is visible rather than silent.
+  if (!is.null(cached)) {
+    age <- as.numeric(difftime(Sys.time(), cached$refreshed_at, units = "mins"))
+    if (age < max_cache_age) {
+      message("cache is ", round(age), " min old, using it as is")
+      return(cached$daily)
+    }
+  }
+
+  # everything before this is final and comes from the cache; everything from
+  # here on is re-read
+  since <- if (is.null(cached)) {
+    NULL
+  } else {
+    as.Date(cached$covered_to) - backdate_days
+  }
+  keep <- if (is.null(cached)) tibble() else filter(cached$daily, date < since)
+
+  # one query per month partition: it keeps each query bounded on a collection
+  # that no longer fits in a single reasonable one, and it gives a long render
+  # something to say while it works
+  months <- partition_months(con)
+  # the collector keeps partitions two months ahead of itself; a boundary at a
+  # month that has not started yet only buys an extra query over an empty table,
+  # and the open-ended final chunk covers them anyway
+  months <- months[months <= Sys.Date()]
+  starts <- if (is.null(since)) {
+    c(list(NULL), as.list(months[-1]))
+  } else {
+    as.list(c(since, months[months > since]))
+  }
+  ends <- c(starts[-1], list(NULL))
+
+  if (is.null(since)) {
+    message("no cache at ", cache, ": reading the whole collection once")
+  } else {
+    message("refreshing from ", since, " (", length(starts), " chunks)")
+  }
+
+  # chunk bounds are Dates, except the open ones at either end
+  label <- function(x, open) if (is.null(x)) open else format(x, "%Y-%m-%d")
+
+  fresh <- tibble()
+  for (i in seq_along(starts)) {
+    started <- Sys.time()
+
+    # label and account_event cannot be pruned by the window, so chunking them
+    # just means scanning both tables again for every month. Read them once,
+    # over the whole window, and let the chunks cover the partitioned tables.
+    if (i == 1) {
+      fresh <- bind_rows(
+        fresh,
+        fetch_daily(con, starts[[1]], NULL, tables = "plain")
+      )
+    }
+    fresh <- bind_rows(
+      fresh,
+      fetch_daily(con, starts[[i]], ends[[i]], tables = "partitioned")
+    )
+
+    # an open-ended chunk is complete as of when it started, not as of now: rows
+    # inserted while it ran may or may not be in it
+    covered_to <- as.POSIXct(ends[[i]] %||% started, tz = "UTC")
+    daily <- bind_rows(keep, fresh) |> arrange(metric, grp, date)
+    dir.create(dirname(cache), showWarnings = FALSE, recursive = TRUE)
+    saveRDS(
+      list(daily = daily, covered_to = covered_to, refreshed_at = Sys.time()),
+      cache
+    )
+
+    message(
+      "  ",
+      label(starts[[i]], "start"),
+      " -> ",
+      label(ends[[i]], "now"),
+      "  ",
+      round(difftime(Sys.time(), started, units = "secs")),
+      "s"
+    )
+  }
+
+  daily
+}
+
+# The last day is always half collected, which puts a cliff at the right edge of
+# every plot. Flag it rather than dropping it silently.
+mark_partial <- function(daily, state) {
+  through <- max(state$lastEventAt)
+  daily |> mutate(partial = date >= as.Date(through))
+}
+```
+
+The small tables are read whole every time.
+Gaps and watermarks are the point of the exercise and there are never many rows of either.
+
+```{r status-helpers}
+collection_gaps <- function(con) {
+  # dbGetQuery rather than tbl() |> collect(): dbplyr introspects the catalogue
+  # to learn the column types before it reads anything, and against a server
+  # this busy that costs far more than the handful of rows it comes back with
+  dbGetQuery(con, 'select * from collection_gap') |>
+    as_tibble() |>
+    mutate(
+      open = is.na(endedAt),
+      until = coalesce(endedAt, Sys.time()),
+      minutes = as.numeric(difftime(until, startedAt, units = "mins")),
+      # a degraded window still collected posts and deletions, it just shed
+      # likes or reposts -- not the same thing as collecting nothing
+      kind = if_else(reason == "degraded", "degraded", "outage")
+    )
+}
+
+stream_state <- function(con) {
+  dbGetQuery(con, 'select * from sub_state') |>
+    as_tibble() |>
+    mutate(
+      lag_min = as.numeric(difftime(Sys.time(), lastEventAt, units = "mins"))
+    )
+}
+
+# Size per logical table, summing each partitioned table's children back under
+# its parent. reltuples is the planner's estimate rather than a count, which is
+# the entire reason this is instant.
+table_sizes <- function(con) {
+  dbGetQuery(
+    con,
+    "
+    select coalesce(i.inhparent::regclass::text, c.relname) as table_name,
+           sum(pg_total_relation_size(c.oid))::float8 as bytes,
+           sum(greatest(c.reltuples, 0)) as approx_rows
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+      left join pg_inherits i on i.inhrelid = c.oid
+     where n.nspname = 'public' and c.relkind = 'r'
+     group by 1
+     order by bytes desc
+  "
+  ) |>
+    as_tibble()
+}
+```
+
+## Data
+
+```{r load-data}
+state <- stream_state(con)
+gaps <- collection_gaps(con)
+sizes <- table_sizes(con)
+daily <- collection_daily(con, backdate_days = backdate_days) |>
+  mark_partial(state)
+```
+
+```{r report-window}
+# how far back the interruption and lag sections look
+window_days <- 30
+recent <- Sys.time() - as.difftime(window_days, units = "days")
+window_gaps <- filter(gaps, until >= recent)
+```
+
+# Main
+
+## Is it still collecting?
+
+Each stream commits a watermark in the same transaction as its cursor, so `lastEventAt` is the point the corpus is genuinely complete through rather than the last time the process was alive.
+The collector's own health check calls itself unhealthy once a stream falls more than ten minutes behind.
+
+```{r streams}
+state |>
+  arrange(service) |>
+  transmute(
+    stream = service,
+    `complete through (UTC)` = format(lastEventAt, "%Y-%m-%d %H:%M"),
+    `behind (min)` = round(lag_min, 1),
+    status = if_else(lag_min > 10, "BEHIND", "ok")
+  ) |>
+  kable(align = "llrl")
+```
+
+## Interruptions
+
+Every interval in which collection was not running normally is recorded in `collection_gap`, which is what separates a quiet day from a day nobody was watching.
+A `degraded` window is not an outage: the collector shed likes or reposts to keep up, but posts and deletions were still collected throughout.
+
+```{r gap-summary}
+#| output: asis
+if (nrow(window_gaps) == 0) {
+  cat(
+    "Collection ran without interruption for the last",
+    window_days,
+    "days.\n"
+  )
+} else {
+  window_gaps |>
+    summarise(
+      intervals = n(),
+      `total (min)` = round(sum(minutes), 1),
+      `longest (min)` = round(max(minutes), 1),
+      `posts still collected` = if_else(first(kind) == "degraded", "yes", "no"),
+      .by = reason
+    ) |>
+    arrange(desc(`total (min)`)) |>
+    kable(align = "lrrrl") |>
+    cat(sep = "\n")
+}
+```
+
+```{r open-gaps}
+#| output: asis
+if (any(gaps$open)) {
+  cat(
+    "**",
+    sum(gaps$open),
+    " gap(s) are still open.** ",
+    "A gap closes on the timestamp of the first event that arrives once the ",
+    "stream recovers, so an open one means collection has not resumed.\n",
+    sep = ""
+  )
+}
+```
+
+## What is in the collection
+
+```{r totals}
+daily |>
+  summarise(rows = sum(n), .by = metric) |>
+  arrange(desc(rows)) |>
+  mutate(rows = comma(rows)) |>
+  kable(align = "lr")
+```
+
+The collection covers `r n_distinct(daily$date)` days, from `r min(daily$date)` to `r max(daily$date)`.
+Row counts below are the planner's estimates rather than exact counts, which is why this table costs nothing to produce.
+
+```{r sizes}
+sizes |>
+  filter(bytes > 0) |>
+  transmute(
+    table = table_name,
+    size = label_bytes("auto_si")(bytes),
+    `approx. rows` = comma(approx_rows, accuracy = 1)
+  ) |>
+  kable(align = "lrr")
+```
+
+## Collected per day
+
+Gaps are drawn as shaded bands behind the series, because that is the question a dip in any of these lines raises: was that a quiet day, or were we not looking?
+They are expanded to whole days rather than drawn to scale, since most gaps are minutes long and would come out thinner than a line on a series this coarse.
+A band means "something was wrong on this day", which is as much as a daily count can say.
+Days on which nothing at all was collected are drawn as zero rather than skipped, so a break in collection cannot hide as a straight line between the days on either side.
+
+```{r gap-bands}
+gap_bands <- function(gaps) {
+  gaps |>
+    mutate(
+      day = map2(as.Date(startedAt), as.Date(until), \(a, b) {
+        seq(a, b, by = "day")
+      })
+    ) |>
+    unnest(day) |>
+    distinct(kind, day) |>
+    transmute(xmin = day, xmax = day + 1, kind)
+}
+
+# A collection younger than a day has no finished day in it yet, and a stream
+# that never connected has no rows at all -- either way, draw what there is
+# rather than an empty panel.
+finished_days <- function(d) if (any(!d$partial)) filter(d, !partial) else d
+
+# A day on which nothing was collected has no row at all rather than a row of
+# zeroes, and geom_line would draw straight through it -- turning an outage into
+# a plausible-looking slope between the days on either side. Fill the calendar in
+# so a day with nothing in it reads as nothing.
+fill_missing_days <- function(d) {
+  d |>
+    complete(nesting(metric, grp), date = full_seq(date, 1), fill = list(n = 0))
+}
+
+volume <- daily |>
+  filter(!metric %in% c("label_post", "label_account")) |>
+  finished_days() |>
+  fill_missing_days() |>
+  filter(date > "2026-08-25")
+```
+
+```{r plot-volume}
+#| fig-width: 10
+#| fig-height: 8
+#| warning: false
+ggplot(volume, aes(date, n)) +
+  geom_line(aes(colour = grp)) +
+  facet_wrap(~metric, scales = "free_y", ncol = 2) +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  labs(
+    x = NULL,
+    y = NULL,
+    colour = NULL,
+    fill = NULL,
+    title = "collected per day"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r plot-volume-outage}
+#| fig-width: 10
+#| fig-height: 8
+#| warning: false
+ggplot(volume, aes(date, n)) +
+  geom_rect(
+    data = gap_bands(gaps),
+    inherit.aes = FALSE,
+    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf, fill = kind),
+    alpha = 0.25
+  ) +
+  geom_line(aes(colour = grp)) +
+  facet_wrap(~metric, scales = "free_y", ncol = 2) +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  scale_fill_manual(values = c(outage = "red", degraded = "orange")) +
+  labs(
+    x = NULL,
+    y = NULL,
+    colour = NULL,
+    fill = NULL,
+    title = "collected per day",
+    subtitle = "shaded: a day on which collection was interrupted or degraded"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Labels
+
+Labels are plotted apart from the rest because there are far more distinct values than fit in a legend, so this is the ones that actually occur in volume.
+A label sits either on a single post or on a whole account, and the retractions are counted separately from the labels being retracted.
+
+```{r plot-labels}
+#| fig-width: 10
+#| fig-height: 4
+#| warning: false
+labels <- daily |>
+  filter(metric %in% c("label_post", "label_account")) |>
+  finished_days() |>
+  fill_missing_days() |>
+  mutate(top = fct_lump_n(grp, 8, w = n))
+
+ggplot(labels, aes(date, n, colour = top)) +
+  geom_line(stat = "summary", fun = sum) +
+  facet_wrap(~metric, scales = "free_y") +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  labs(x = NULL, y = NULL, colour = NULL, title = "labels applied per day") +
+  theme_minimal()
+```
+
+# wrap up
+
+The daily counts were already saved by `collection_daily()`, which is what makes the next render quick.
+Afterwards we get some information which is important to reproduce the report.
+
+```{r cache-state}
+cache_state <- readRDS(cache_file)
+tibble(
+  cache = basename(cache_file),
+  `complete through (UTC)` = format(cache_state$covered_to, "%Y-%m-%d %H:%M"),
+  `refreshed at` = format(cache_state$refreshed_at, "%Y-%m-%d %H:%M"),
+  `age (min)` = round(as.numeric(difftime(
+    Sys.time(),
+    cache_state$refreshed_at,
+    units = "mins"
+  ))),
+  days = n_distinct(cache_state$daily$date)
+) |>
+  kable(align = "lllrr")
+```
+
+```{r}
+dbDisconnect(con)
+sessionInfo()
+Sys.time()
+# note how long the report takes to (re-)render
+Sys.time() - start
+```
