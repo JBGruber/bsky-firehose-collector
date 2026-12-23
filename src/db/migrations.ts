@@ -716,3 +716,26 @@ migrations['006'] = {
     await db.schema.dropTable('collection_gap').execute()
   },
 }
+
+/**
+ * Every version of a post, as published.
+ *
+ * Bluesky added editing on 15 Dec 2026, and edits matter to the project as much
+ * as deletions do. `post` already keeps each version as its own row (005), but
+ * only the columns the collector extracts: text, reply refs and the link card.
+ * An edit that changes only languages, facets or self-labels -- adding a
+ * content warning, say -- was a second row identical to the first apart from
+ * its cid. `record` keeps the whole record of each version, so what changed can
+ * always be read off.
+ *
+ * Nullable with no default, so on the partitioned table this is a catalog
+ * change only: no partition is rewritten. Rows from before it stay null.
+ */
+migrations['007'] = {
+  async up(db: Kysely<unknown>) {
+    await sql`alter table "post" add column "record" jsonb`.execute(db)
+  },
+  async down(db: Kysely<unknown>) {
+    await sql`alter table "post" drop column "record"`.execute(db)
+  },
+}

@@ -8,6 +8,8 @@ import { ColumnType, Generated } from 'kysely'
 type Timestamptz = ColumnType<Date, string, string>
 type TimestamptzOrNull = ColumnType<Date | null, string | null, string | null>
 type Bigint = ColumnType<string, number, number>
+/** jsonb: inserted as a JSON string, returned parsed */
+type JsonbOrNull = ColumnType<unknown, string | null, string | null>
 
 export type DatabaseSchema = {
   post: Post
@@ -56,6 +58,13 @@ export type Post = {
   linkUrl: string
   linkTitle: string
   linkDescription: string
+  /**
+   * The record of this version exactly as published, in the atproto JSON form
+   * (CIDs as `{"$link"}`). The columns above hold only part of a post, so an
+   * edit that changes languages, facets, self-labels or alt text looked
+   * identical to its original there. Null for rows written before migration 007.
+   */
+  record: JsonbOrNull
 }
 
 /**

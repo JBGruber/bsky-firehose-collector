@@ -577,6 +577,72 @@ const run = async () => {
   })
   await rm(dlDir, { recursive: true, force: true })
 
+  console.log('Post edits -- every version keeps its whole record')
+  const versions = async (...specs: OpSpec[][]) => {
+    const s = new FirehoseSubscription(fakeDb, 'wss://edits', { dataDir: null }) as any
+    const rows: any[] = []
+    for (const [i, spec] of specs.entries()) {
+      const buf = { posts: [], media: [], postDeletions: [], engagements: [], engagementDeletions: [], accountEvents: [] } as any
+      const fill = await s.prepare(await commit(spec, { seq: 700 + i }))
+      fill?.(buf)
+      rows.push(...buf.posts)
+    }
+    return rows
+  }
+  await check('an edit that changes only languages and self-labels is visible in the record', async () => {
+    const original = { ...goodPost, langs: ['en'] }
+    const edited = {
+      ...goodPost,
+      langs: ['de'],
+      labels: { $type: 'com.atproto.label.defs#selfLabels', values: [{ val: 'graphic-media' }] },
+    }
+    const [a, b] = await versions(
+      [{ collection: ids.AppBskyFeedPost, record: original }],
+      [{ collection: ids.AppBskyFeedPost, action: 'update', record: edited }],
+    )
+    assert.equal(a.isEdit, false)
+    assert.equal(b.isEdit, true)
+    assert.equal(a.text, b.text, 'the extracted columns cannot tell the versions apart')
+    assert.deepEqual(JSON.parse(a.record).langs, ['en'])
+    assert.deepEqual(JSON.parse(b.record).langs, ['de'])
+    assert.equal(JSON.parse(a.record).labels, undefined)
+    assert.equal(JSON.parse(b.record).labels.values[0].val, 'graphic-media')
+  })
+  await check('blob refs are kept in the atproto JSON form and read back', async () => {
+    const withImage = {
+      ...goodPost,
+      embed: {
+        $type: 'app.bsky.embed.images',
+        images: [{
+          alt: 'alt',
+          image: { $type: 'blob', ref: fixtureCid, mimeType: 'image/jpeg', size: 1234 },
+          aspectRatio: { width: 4, height: 3 },
+        }],
+      },
+    }
+    const [row] = await versions([{ collection: ids.AppBskyFeedPost, record: withImage }])
+    const json = JSON.parse(row.record)
+    assert.equal(json.embed.images[0].image.ref.$link, fixtureCid.toString())
+    const back = jsonToLex(json) as any
+    assert.equal(String(back.embed.images[0].image.ref), fixtureCid.toString())
+  })
+  await check('NULs and lone surrogates, which Postgres refuses in jsonb, are cleaned out', async () => {
+    // NULs where the lexicon lets them through: in the text, and in a field
+    // a third-party client added. A lone surrogate cannot survive CBOR's UTF-8
+    // (the encoder already replaces it), so it arrives as U+FFFD either way.
+    const nasty = {
+      ...goodPost,
+      text: 'a\u0000b',
+      ['x\u0000y']: 'c\u0000d lone \ud800 surrogate',
+    }
+    const [row] = await versions([{ collection: ids.AppBskyFeedPost, record: nasty }])
+    assert.ok(!row.record.includes('\\u0000'), row.record)
+    assert.ok(!row.record.includes('\\ud800'), row.record)
+    const json = JSON.parse(row.record)
+    assert.equal(json.text, 'ab')
+    assert.equal(json.xy, 'cd lone \ufffd surrogate')
+  })
+
   console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
   process.exit(failures === 0 ? 0 : 1)
 }

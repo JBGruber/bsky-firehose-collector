@@ -1,4 +1,5 @@
 import { Insertable } from 'kysely'
+import { lexToJson } from '@atproto/lexicon'
 import {
   OutputSchema as RepoEvent,
   isAccount,
@@ -25,6 +26,30 @@ function sanitizeForPostgres(text: string | null | undefined): string {
   if (text === null || text === undefined) return '';
   // Remove null bytes which cause PostgreSQL errors
   return text.replace(/\0/g, '');
+}
+
+/**
+ * A post record as JSON for the `record` column: the atproto JSON form, so CIDs
+ * become `{"$link"}` and `jsonToLex` reads it back. Postgres refuses two things
+ * a JS string can hold -- a NUL character, which jsonb rejects anywhere, keys
+ * included, and a lone UTF-16 surrogate -- and either would fail the whole
+ * batch, so both are cleaned out. The `text` column has always stripped NULs
+ * for the same reason.
+ */
+const recordJson = (record: unknown): string =>
+  JSON.stringify(jsonbSafe(lexToJson(record)))
+
+const jsonbSafe = (value: unknown): unknown => {
+  if (typeof value === 'string') return value.replace(/\0/g, '').toWellFormed()
+  if (Array.isArray(value)) return value.map(jsonbSafe)
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [key, val] of Object.entries(value)) {
+      out[key.replace(/\0/g, '').toWellFormed()] = jsonbSafe(val)
+    }
+    return out
+  }
+  return value
 }
 
 // `Insertable` rather than the table types: the new tables use ColumnType, so
@@ -362,6 +387,9 @@ export class FirehoseSubscription extends StreamSubscriptionBase<
         linkUrl: card ? card.uri : "",
         linkTitle: sanitizeForPostgres(card ? card.title : ""),
         linkDescription: sanitizeForPostgres(card ? card.description : ""),
+        // the whole version, so an edit to anything the columns above leave
+        // out is still visible
+        record: recordJson(write.record),
       }
     }
     const posts = ops.posts.creates
