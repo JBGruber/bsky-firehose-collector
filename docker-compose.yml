@@ -77,6 +77,64 @@ services:
       start_period: 60s
       retries: 3
 
+  # E1 -- the early-warning monitor (plan.md, Section 6). Same image, its own
+  # process, and no depends_on: it has to start and keep running whatever
+  # state the collector and the database are in. It alerts through ntfy, and
+  # pings the external heartbeat only while publishing to ntfy works.
+  #
+  # In .env (never in this file):
+  #   NTFY_TOPIC        a long random name, e.g. `openssl rand -hex 16`; on
+  #                     ntfy.sh it is the only password
+  #   NTFY_URL          only if not https://ntfy.sh
+  #   NTFY_TOKEN        only if the ntfy server requires a login
+  #   HEALTHCHECKS_URL  the check's ping URL (period 5 min); give the check
+  #                     email as well as ntfy, so a broken ntfy cannot silence
+  #                     both
+  monitor:
+    image: jbgruber/bsky-firehose-collector:20260910
+    # built here too, so `up` never pulls an image of that name from a
+    # registry -- one that predates the monitor
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: collector-monitor
+    hostname: collector-monitor
+    restart: unless-stopped
+    command: ["node", "dist/monitor.js"]
+    logging:
+      options:
+        max-size: 10m
+    volumes:
+      # read-only, for statfs: every volume is on the same disk
+      - data:/app/data:ro
+      # alert levels, hourly samples, the date of the last digest
+      - monitor:/app/monitor
+    environment:
+      NODE_ENV: production
+      MONITOR_HEALTH_URL: http://collector:3000/health
+      MONITOR_DISK_PATH: /app/data
+      MONITOR_STATE_DIR: /app/monitor
+      NTFY_URL: ${NTFY_URL:-https://ntfy.sh}
+      NTFY_TOPIC: ${NTFY_TOPIC:-}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+      HEALTHCHECKS_URL: ${HEALTHCHECKS_URL:-}
+      # every threshold of the watermark alert counts back from this
+      MONITOR_RELAY_RETENTION_HOURS: 72
+      # Berlin time
+      MONITOR_DIGEST_HOUR: 8
+      # the phases, in UTC: the disk is projected to the end of the current one
+      COLLECTOR_PHASE1_START: 2027-01-01T00:00:00Z
+      COLLECTOR_PHASE1_END: 2027-04-01T00:00:00Z
+      COLLECTOR_COLLECTION_END: 2027-10-01T00:00:00Z
+      # the same as the collector's, so both name the same streams
+      COLLECTOR_SUBSCRIPTION_ENDPOINT: wss://bsky.network
+      # read in a read-only session with a 30 s statement timeout
+      COLLECTOR_DB_HOST: collector-db
+      COLLECTOR_DB_PORT: 5432
+      COLLECTOR_DB_USER: collector
+      COLLECTOR_DB_PASSWORD: ${db_pw:-collector}
+      COLLECTOR_DB_DATABASE: collector-db
+
   collector-db:
     image: postgres:17
     container_name: collector-db
@@ -139,3 +197,4 @@ services:
 volumes:
   data:
   db:
+  monitor:
