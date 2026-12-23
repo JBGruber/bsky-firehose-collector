@@ -11,6 +11,11 @@ services:
       options:
         max-size: 10m
     volumes:
+      # Part D -- the disk fallback. Batches the database cannot take are
+      # written here as NDJSON instead of to Postgres; reconcile them with
+      # `docker compose exec collector node dist/backfill.js`. The collector
+      # writes to /app/data by default; COLLECTOR_DATA_DIR changes that only
+      # for runs outside this container.
       - data:/app/data
     environment:
       NODE_ENV: production
@@ -26,15 +31,16 @@ services:
       COLLECTOR_PORT: 3000
       COLLECTOR_MAX_LAG_MS: 600000
       COLLECTOR_STATS_INTERVAL_MS: 60000
-      # Part D -- the fallback ladder. Shed the least valuable stream first, and
-      # record every transition in collection_gap. Rung 3 writes batches to
-      # NDJSON under COLLECTOR_DATA_DIR instead of Postgres; reconcile them with
-      # `docker compose exec collector node dist/backfill.js`. A database that
-      # cannot be written to also lands on rung 3, but sheds nothing.
-      COLLECTOR_DATA_DIR: /app/data
-      COLLECTOR_SHED_LIKES_LAG_MS: 60000
-      COLLECTOR_SHED_REPOSTS_LAG_MS: 300000
-      COLLECTOR_SPILL_LAG_MS: 900000
+      # R2.1, the policy half: lag no longer changes what is written, or where.
+      # Ten days is far beyond the relay's 72 h, so lag never reaches the
+      # shedding or spilling rungs of the fallback ladder. In run 2 the lag came
+      # from the relay while the database sat idle: shedding left 44% of
+      # minutes after 12 Oct without likes, and spilling on lag sent a 72 h
+      # catch-up (121 M rows) to disk that Postgres could have taken. The code
+      # half, which removes these rungs, follows in February.
+      COLLECTOR_SHED_LIKES_LAG_MS: 864000000
+      COLLECTOR_SHED_REPOSTS_LAG_MS: 864000000
+      COLLECTOR_SPILL_LAG_MS: 864000000
       # how long lag has to stay down before stepping back up one rung
       COLLECTOR_LADDER_RECOVER_MS: 120000
       # Database connection details
