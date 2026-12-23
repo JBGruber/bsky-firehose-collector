@@ -40,6 +40,8 @@ export type StreamStats = {
   deadLetterLost: number
   /** connections dropped by the stall watchdog (R1.2); part of `reconnects` */
   stalls: number
+  /** times the stream's loop ended other than by stop() and was started again (R1.3) */
+  loopRestarts: number
   openGaps: { reason: string; startedAt: string; detail: string | null }[]
 }
 
@@ -83,6 +85,7 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
   private stalls = 0
   private stallTimeoutMs = 60_000
   private stallTimer: NodeJS.Timeout | null = null
+  private loopRestarts = 0
 
   private connected = false
   private eventsSeen = 0
@@ -101,6 +104,8 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
   private dbGap: Gap | null = null
   private ladderTimer: NodeJS.Timeout | null = null
   private readonly dataDir: string | null
+  /** init() is retried until the database answers; the files are set up once */
+  private filesReady = false
 
   private deadLetters: DeadLetterWriter | null = null
   private deadLettered = 0
@@ -197,9 +202,13 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
   /**
    * Everything that has to happen before the first frame: the disk fallback,
    * and the gap covering however long this stream was not running.
+   *
+   * Rejects while the database cannot be read, having changed nothing that a
+   * second call would repeat, so the caller retries it until it resolves (R1.3).
    */
   async init(): Promise<void> {
-    if (this.dataDir) {
+    if (this.dataDir && !this.filesReady) {
+      this.filesReady = true
       this.writer.spill = await SpillWriter.create(this.dataDir, this.service)
       this.deadLetters = await DeadLetterWriter.create(
         this.dataDir,
@@ -253,8 +262,47 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
     )
     this.stallTimer.unref()
 
-    this.running = this.loop(subscriptionReconnectDelay)
+    this.running = this.supervise(subscriptionReconnectDelay)
     return this.running
+  }
+
+  /**
+   * R1.3 -- loop() returns only on stop(). If it ends any other way, start it
+   * again from the committed cursor, inside the process: a stream that has
+   * quietly stopped next to one that is still running looks alive to everything
+   * but the watermark. Only an exception outside the per-connection `try` gets
+   * here, so this is a guard against bugs, not a path the relay can trigger.
+   */
+  private async supervise(subscriptionReconnectDelay: number): Promise<void> {
+    const ceilingMs = envInt('COLLECTOR_RECONNECT_MAX_DELAY_MS', 300_000)
+    const stableMs = envInt('COLLECTOR_RECONNECT_STABLE_MS', 60_000)
+    let attempt = 0
+    while (!this.stopped) {
+      const startedAt = Date.now()
+      try {
+        await this.loop(subscriptionReconnectDelay)
+        if (this.stopped) break
+        logError(`${this.name} subscription loop ended unexpectedly; restarting it`)
+      } catch (err) {
+        if (this.stopped) break
+        logError(`${this.name} subscription loop failed; restarting it`, err)
+      }
+      this.loopRestarts++
+      this.connected = false
+      // as after any disconnect: the cursor first, then the gap from it
+      try {
+        await this.writer.flush()
+        this.openResumeGap('disconnected', 'subscription loop restarted')
+      } catch (err) {
+        logError(`${this.name}: could not record the restart of its loop`, err)
+      }
+      if (Date.now() - startedAt >= stableMs) attempt = 0
+      attempt++
+      await wait(
+        backoffDelay(attempt, subscriptionReconnectDelay, ceilingMs),
+        this.ac.signal,
+      )
+    }
   }
 
   /**
@@ -360,8 +408,11 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       })
       this.conn = conn
       this.framesOnConnection = 0
-      const events = this.openStream(conn.signal)[Symbol.asyncIterator]()
+      let events: AsyncIterator<Evt> | null = null
       try {
+        // inside the try: a connection that cannot even be created is a
+        // failed connection like any other, not the end of the loop
+        events = this.openStream(conn.signal)[Symbol.asyncIterator]()
         for (;;) {
           this.waitingSince = Date.now()
           // Raced against the abort rather than trusted to end on it: a
@@ -399,7 +450,7 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
         // Ends the socket whatever state it is in. return() is not awaited, for
         // the same reason as above; it only lets the iterator clean up.
         conn.abort()
-        events.return?.(undefined)?.catch(() => {})
+        events?.return?.(undefined)?.catch(() => {})
       }
       this.connected = false
       if (this.stopped) break
@@ -638,6 +689,7 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       deadLettered: this.deadLettered,
       deadLetterLost: this.deadLetterLost,
       stalls: this.stalls,
+      loopRestarts: this.loopRestarts,
       openGaps: this.gaps.open.map((gap) => ({
         reason: gap.reason,
         startedAt: new Date(gap.startedAt).toISOString(),

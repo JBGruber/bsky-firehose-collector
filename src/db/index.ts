@@ -5,7 +5,7 @@ const { Pool } = pg
 import { Kysely, Migrator, PostgresDialect } from 'kysely'
 import { DatabaseSchema } from './schema.js'
 import { migrationProvider } from './migrations.js'
-import { envInt, logError } from '../util/common.js'
+import { describeError, envInt, logError } from '../util/common.js'
 
 export type DbOptions = {
   max?: number
@@ -47,11 +47,23 @@ export const createDb = (
       envInt('COLLECTOR_DB_STATEMENT_TIMEOUT_MS', 60_000),
   })
 
-  // Without this listener, an error on an *idle* client -- a database restart, a
-  // network blip -- is an unhandled 'error' event, which takes the process down.
-  pool.on('error', (err) => {
-    logError('idle database client errored (pool will replace it)', err)
+  // A lost connection -- a database restart, a crash, a network blip -- is an
+  // 'error' event on its client, and an 'error' event nobody listens for takes
+  // the process down. The pool listens only while a client is idle: once a
+  // query or transaction has checked it out, the event had no listener, and
+  // the collector exited if Postgres went away while a write held a connection
+  // (R1.3; r13-check.ts). So every client gets its own listener as it connects. The
+  // query using the client fails by itself and is handled where it was issued;
+  // the pool drops the client when it comes back. One line, because the error
+  // carries the whole client object.
+  pool.on('connect', (client) => {
+    client.on('error', (err) => {
+      logError(`database connection lost (the pool replaces it): ${describeError(err)}`)
+    })
   })
+  // still required: the pool re-emits an idle client's error here, and the
+  // listener above has already logged it
+  pool.on('error', () => {})
 
   return new Kysely<DatabaseSchema>({
     dialect: new PostgresDialect({ pool }),

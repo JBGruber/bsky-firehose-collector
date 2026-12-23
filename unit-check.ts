@@ -4,7 +4,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer, AddressInfo, Socket } from 'net'
-import { wait } from './src/util/common.js'
+import { describeError, wait } from './src/util/common.js'
 import { FallbackLadder } from './src/util/ladder.js'
 import {
   recordDrop,
@@ -32,6 +32,9 @@ import { encode } from '@atproto/lex-cbor'
 import { MessageFrame } from '@atproto/xrpc-server'
 // the server side of the R1.2 checks; installed with @atproto/ws-client
 import { WebSocketServer } from 'ws'
+import { get } from 'http'
+import { retryUntilDone, startupState } from './src/util/startup.js'
+import { startHealthServer } from './src/util/health.js'
 
 let failures = 0
 const check = (name: string, fn: () => void | Promise<void>) =>
@@ -810,6 +813,180 @@ const run = async () => {
     assert.ok(s.opened >= 2, `opened ${s.opened} time(s) in ${took}ms`)
     assert.ok(s.stats().stalls >= 1)
     await stopQuickly(s)
+  })
+
+  console.log('R1.3 -- the database being down never ends the process')
+  await check('a failing step is retried until it succeeds, and the wait is reported', async () => {
+    const state = startupState()
+    const seen: string[] = []
+    let calls = 0
+    const result = await retryUntilDone(
+      'migrations',
+      async () => {
+        calls++
+        if (calls <= 3) {
+          seen.push(`${state.status}/${state.attempts}`)
+          throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), {
+            code: 'ECONNREFUSED',
+          })
+        }
+        seen.push(`${state.status}/${state.attempts}/${state.lastError}`)
+        return 'done'
+      },
+      { state, signal: new AbortController().signal, baseMs: 5, ceilingMs: 20 },
+    )
+    assert.equal(result, 'done')
+    assert.equal(calls, 4)
+    assert.deepEqual(seen, [
+      'starting/0',
+      'waiting for database/1',
+      'waiting for database/2',
+      'waiting for database/3/connect ECONNREFUSED 127.0.0.1:5432',
+    ])
+    assert.equal(state.status, 'starting', 'back to starting once it worked')
+    assert.equal(state.step, null)
+    assert.equal(state.lastError, null)
+  })
+  await check('a stop while waiting for the database ends the wait at once', async () => {
+    const state = startupState()
+    const ac = new AbortController()
+    const waiting = retryUntilDone(
+      'migrations',
+      async () => { throw new Error('the database system is in recovery mode') },
+      { state, signal: ac.signal, baseMs: 60_000, ceilingMs: 60_000 },
+    )
+    await wait(50)
+    assert.equal(state.status, 'waiting for database')
+    assert.equal(state.step, 'migrations')
+    const t = Date.now()
+    ac.abort()
+    assert.equal(await waiting, undefined)
+    assert.ok(Date.now() - t < 50, `took ${Date.now() - t}ms`)
+  })
+  await check('a refused connection is described by its first error, not an empty one', () => {
+    const refused = Object.assign(new Error('connect ECONNREFUSED ::1:5432'), { code: 'ECONNREFUSED' })
+    assert.equal(describeError(new AggregateError([refused], '')), 'connect ECONNREFUSED ::1:5432')
+    assert.equal(
+      describeError(Object.assign(new Error('could not extend file'), { code: '53100' })),
+      '53100: could not extend file',
+    )
+  })
+  const getHealth = (port: number) =>
+    new Promise<{ code: number; body: any }>((resolve, reject) => {
+      get({ host: '127.0.0.1', port, path: '/health' }, (res) => {
+        let data = ''
+        res.on('data', (c) => (data += c))
+        res.on('end', () => resolve({ code: res.statusCode ?? 0, body: JSON.parse(data) }))
+      }).on('error', reject)
+    })
+  await check('/health answers before the database does, and says what it is waiting for', async () => {
+    const state = startupState()
+    const connectedStream = {
+      name: 'repo', connected: true, lagMs: 100, lastEventAt: Date.now(),
+      lastFlushAt: null, dbUnavailable: false,
+    } as any
+    const server = startHealthServer({
+      port: 0,
+      host: '127.0.0.1',
+      maxLagMs: 600_000,
+      streams: () => [connectedStream],
+      startup: () => state,
+    })
+    try {
+      await new Promise((r) => server.once('listening', r))
+      const port = (server.address() as AddressInfo).port
+      state.status = 'waiting for database'
+      state.step = 'database migrations'
+      state.attempts = 7
+      state.waitingSince = Date.now() - 60_000
+      state.lastError = 'ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:5432'
+      const waiting = await getHealth(port)
+      assert.equal(waiting.code, 503)
+      assert.equal(waiting.body.status, 'waiting for database')
+      assert.equal(waiting.body.startup.step, 'database migrations')
+      assert.equal(waiting.body.startup.attempts, 7)
+      assert.match(waiting.body.startup.waitingSince, /^\d{4}-\d\d-\d\dT/)
+      // a connected stream does not make a collector that is not running healthy
+      assert.equal(waiting.body.healthy, false)
+      state.status = 'running'
+      const running = await getHealth(port)
+      assert.equal(running.code, 200)
+      assert.equal(running.body.status, 'ok')
+      assert.equal(running.body.startup, undefined)
+    } finally {
+      server.close()
+    }
+  })
+  await check('init() can be retried until the database answers; the files are set up once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'r13-'))
+    let down = true
+    const flakyDb = {
+      selectFrom: () => ({
+        selectAll: () => ({
+          where: () => ({
+            executeTakeFirst: async () => {
+              if (down) throw new Error('connect ECONNREFUSED 127.0.0.1:5432')
+              return { service: 'wss://r13', cursor: '42', lastEventAt: new Date(ts).toISOString() }
+            },
+          }),
+        }),
+      }),
+    } as any
+    const s = new LivenessStream('wss://r13') as any
+    s.db = flakyDb
+    s.dataDir = dir
+    const opened: string[] = []
+    s.gaps.openGap = (reason: string) => { opened.push(reason); return {} }
+    try {
+      await assert.rejects(s.init(), /ECONNREFUSED/)
+      const spill = s.writer.spill
+      assert.ok(spill, 'the disk fallback was set up on the first attempt')
+      assert.deepEqual(opened, [], 'nothing recorded while the state could not be read')
+      await assert.rejects(s.init(), /ECONNREFUSED/)
+      down = false
+      await s.init()
+      assert.equal(s.writer.spill, spill, 'not set up a second time')
+      assert.deepEqual(opened, ['restart'], 'one restart gap, from the stored watermark')
+    } finally {
+      await s.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+  await check('a connection that cannot even be created is retried like a failed one', async () => {
+    const s = new LivenessStream('wss://unconstructable', () => {
+      throw new Error('bad endpoint')
+    })
+    s.run(20).catch(() => {})
+    const took = await until(() => s.opened >= 3, 2_000)
+    assert.ok(s.opened >= 3, `opened ${s.opened} time(s) in ${took}ms`)
+    assert.equal(s.stats().loopRestarts, 0, 'an ordinary reconnect, not a restart')
+    assert.ok(s.stats().reconnects >= 2)
+    await stopQuickly(s)
+  })
+  await check('a loop that ends other than by stop() is started again', async () => {
+    let n = 0
+    const s = new LivenessStream('wss://supervised', () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          // a frame with no seq: nothing for the (absent) database to write
+          if (n++ === 0) return { value: {}, done: false }
+          throw new Error('relay went away')
+        },
+      }),
+    })) as any
+    // the gap after the first disconnect throws: a bug outside the
+    // per-connection try, which used to end the loop for good
+    let gapCalls = 0
+    s.gaps.openGap = () => {
+      if (gapCalls++ === 0) throw new Error('bug in gap bookkeeping')
+      return {}
+    }
+    s.run(20).catch(() => {})
+    const took = await until(() => s.opened >= 2, 2_000)
+    assert.ok(s.opened >= 2, `opened ${s.opened} time(s) in ${took}ms`)
+    assert.equal(s.stats().loopRestarts, 1)
+    await stopQuickly(s)
+    assert.equal(s.stats().loopRestarts, 1, 'stop() is not a restart')
   })
   delete process.env.COLLECTOR_STALL_TIMEOUT_MS
 

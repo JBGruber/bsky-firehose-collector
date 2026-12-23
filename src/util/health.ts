@@ -1,6 +1,7 @@
 import { createServer, Server } from 'http'
 import { StreamStats } from './subscription.js'
 import { log, logError } from './common.js'
+import { StartupState } from './startup.js'
 import {
   dropStats,
   formatDrops,
@@ -14,6 +15,8 @@ export type HealthOptions = {
   /** a stream lagging further behind than this reports unhealthy */
   maxLagMs: number
   streams: () => StreamStats[]
+  /** R1.3: absent means the collector is already running */
+  startup?: () => StartupState
 }
 
 const startedAt = Date.now()
@@ -43,15 +46,32 @@ const snapshot = (opts: HealthOptions) => {
   // not receiving it, and that needs to be visible to whatever is watching --
   // restarting will not fix it, and it is the one state that leaves work to do
   // afterwards.
-  const healthy = streams.every(
-    (stream) =>
-      stream.connected &&
-      stream.effectiveLagMs <= opts.maxLagMs &&
-      !stream.dbUnavailable,
-  )
+  //
+  // Before startup has finished, nothing is being collected whatever the
+  // streams say, and the status names what the collector is waiting for.
+  const startup = opts.startup?.() ?? null
+  const starting = startup && startup.status !== 'running' ? startup : null
+  const healthy =
+    starting === null &&
+    streams.every(
+      (stream) =>
+        stream.connected &&
+        stream.effectiveLagMs <= opts.maxLagMs &&
+        !stream.dbUnavailable,
+    )
   return {
-    status: healthy ? 'ok' : 'degraded',
+    status: starting ? starting.status : healthy ? 'ok' : 'degraded',
     uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+    ...(starting
+      ? {
+          startup: {
+            ...starting,
+            waitingSince: starting.waitingSince
+              ? new Date(starting.waitingSince).toISOString()
+              : null,
+          },
+        }
+      : {}),
     maxLagMs: opts.maxLagMs,
     // A6: records that never made it into the corpus, by reason. Needed to
     // describe the corpus whether or not the number turns out to be zero.
@@ -107,6 +127,7 @@ export const startStatsLogger = (
           `buffer ${stats.bufferDepth} | cursor ${stats.committedSeq ?? 'none'} | ` +
           `reconnects ${stats.reconnects} | flush errors ${stats.flushErrors}` +
           (stats.stalls > 0 ? ` | stalls ${stats.stalls}` : '') +
+          (stats.loopRestarts > 0 ? ` | loop restarts ${stats.loopRestarts}` : '') +
           (stats.mode === 'normal' ? '' : ` | MODE ${stats.mode}`) +
           (stats.spilledRows > 0 ? ` | spilled ${stats.spilledRows}` : '') +
           (stats.deadLettered > 0 ? ` | dead-lettered ${stats.deadLettered}` : '') +

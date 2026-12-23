@@ -47,6 +47,27 @@ export const logError = (msg: string, ...rest: unknown[]) => {
 }
 
 /**
+ * One line for the log and the health endpoint, without the stack or the
+ * properties an error drags along (a pg error carries its whole client).
+ * node-postgres reports a refused connection to a host with several addresses
+ * as an AggregateError with an empty message; the first of its errors says
+ * what happened.
+ */
+export const describeError = (err: unknown): string => {
+  if (err instanceof AggregateError && !err.message && err.errors.length > 0) {
+    return describeError(err.errors[0])
+  }
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code
+    const message = err.message || err.name
+    return typeof code === 'string' && !message.includes(code)
+      ? `${code}: ${message}`
+      : message
+  }
+  return String(err)
+}
+
+/**
  * Exponential backoff with equal jitter, capped at `ceilingMs`.
  *
  * The jitter matters as much as the backoff: both streams reconnect against
