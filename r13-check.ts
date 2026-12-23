@@ -93,6 +93,9 @@ const start = async (dbProxyPort: number, healthPort: number, dataDir: string, l
     COLLECTOR_LISTENHOST: '127.0.0.1',
     COLLECTOR_DATA_DIR: dataDir,
     COLLECTOR_DB_RETRY_MAX_DELAY_MS: '2000',
+    // R1.5: a database that is back is noticed by the next probe; well inside
+    // the 30s the check allows for it
+    COLLECTOR_DB_PROBE_MS: '5000',
     COLLECTOR_STATS_INTERVAL_MS: '5000',
     // lag must not move anything to disk here: this is about the database
     COLLECTOR_SHED_LIKES_LAG_MS: '864000000',

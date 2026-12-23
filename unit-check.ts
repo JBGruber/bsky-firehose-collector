@@ -35,6 +35,7 @@ import { WebSocketServer } from 'ws'
 import { get } from 'http'
 import { retryUntilDone, startupState } from './src/util/startup.js'
 import { startHealthServer } from './src/util/health.js'
+import { BatchWriter } from './src/util/batchWriter.js'
 
 let failures = 0
 const check = (name: string, fn: () => void | Promise<void>) =>
@@ -1047,6 +1048,157 @@ const run = async () => {
     assert.equal(s.stats().loopRestarts, 1, 'stop() is not a restart')
   })
   delete process.env.COLLECTOR_STALL_TIMEOUT_MS
+
+  console.log('R1.5 -- only rows written to Postgres mean the database is back')
+  // The disk as it was on 11 Dec 2026: every insert fails with 53100, while the
+  // one-row cursor upsert still goes through.
+  const disk = { full: true, inserts: 0, cursors: 0 }
+  const diskDb = {
+    transaction: () => ({
+      execute: async (fn: (trx: any) => Promise<void>) => {
+        const chain: any = {
+          values: () => chain,
+          onConflict: () => chain,
+          execute: async () => { disk.cursors++ },
+        }
+        await fn({ insertInto: () => chain })
+      },
+    }),
+  } as any
+  const diskSpec = {
+    empty: () => ({ rows: [] as number[] }),
+    size: (b: { rows: number[] }) => b.rows.length,
+    write: async () => {
+      disk.inserts++
+      if (disk.full) {
+        throw Object.assign(new Error('could not extend file: No space left on device'), {
+          code: '53100',
+        })
+      }
+    },
+    tables: (b: { rows: number[] }) => ({ post: b.rows }),
+  }
+  const spillDir = await mkdtemp(join(tmpdir(), 'r15-'))
+  const diskWriter = async (opts: { shouldSpill?: () => boolean } = {}) => {
+    disk.full = true
+    disk.inserts = 0
+    disk.cursors = 0
+    return new BatchWriter(diskDb, 'wss://r15', diskSpec, {
+      spill: await SpillWriter.create(spillDir, 'wss://r15'),
+      maxAttempts: 1,
+      flushIntervalMs: 60_000,
+      probeIntervalMs: 150,
+      ...opts,
+    })
+  }
+  const batch = async (w: BatchWriter<{ rows: number[] }>, seq: number, rows = 1) => {
+    await w.add((b) => { for (let i = 0; i < rows; i++) b.rows.push(seq) }, seq, Date.parse(ts) + seq)
+    await w.flush()
+  }
+  await check('a cursor that can still be written does not make a full disk look recovered', async () => {
+    const w = await diskWriter()
+    await batch(w, 1)
+    assert.equal(w.dbUnavailable, true)
+    assert.equal(disk.inserts, 1)
+    // the 11 Dec cycle was one of these every 5 s: spill, cursor upsert
+    // succeeds, "recovered", next batch back to Postgres, fails, spills
+    for (let seq = 2; seq <= 13; seq++) await batch(w, seq)
+    assert.equal(w.dbUnavailable, true, 'still unavailable after the cursor writes')
+    assert.equal(disk.inserts, 1, 'no batch went back to Postgres before a probe was due')
+    assert.equal(w.committedSeq, 13, 'the cursor still follows the spilled rows')
+    assert.equal(w.spilledRows, 13)
+    assert.equal(w.rowsWritten, 0)
+  })
+  await check('one batch per probe interval tries Postgres; only rows written clear the flag', async () => {
+    const w = await diskWriter()
+    await batch(w, 1)
+    await wait(200)
+    await batch(w, 2)
+    assert.equal(disk.inserts, 2, 'the probe tried Postgres')
+    assert.equal(w.dbUnavailable, true)
+    assert.equal(w.spilledRows, 2, 'the failed probe was spilled like the rest')
+    await batch(w, 3)
+    assert.equal(disk.inserts, 2, 'the next probe is a whole interval away')
+    // a flush with no rows commits the cursor alone, which proves nothing
+    const cursors = disk.cursors
+    await batch(w, 4, 0)
+    assert.equal(disk.cursors, cursors + 1)
+    assert.equal(w.dbUnavailable, true, 'a cursor-only flush cleared the flag')
+    disk.full = false
+    await batch(w, 5)
+    assert.equal(disk.inserts, 2, 'not before the probe is due')
+    await wait(200)
+    await batch(w, 6)
+    assert.equal(disk.inserts, 3)
+    assert.equal(w.dbUnavailable, false)
+    assert.equal(w.rowsWritten, 1)
+    await batch(w, 7)
+    assert.equal(disk.inserts, 4, 'straight to Postgres again')
+    assert.equal(w.spilledRows, 4)
+  })
+  await check('a due probe tries Postgres even while lag has the stream spilling', async () => {
+    const w = await diskWriter({ shouldSpill: () => true })
+    w.dbUnavailable = true
+    await batch(w, 1)
+    assert.equal(disk.inserts, 1)
+    disk.full = false
+    await wait(200)
+    await batch(w, 2)
+    assert.equal(w.dbUnavailable, false, 'nothing else would ever clear it')
+    await batch(w, 3)
+    assert.equal(disk.inserts, 2, 'back on disk, for the lag')
+  })
+  // the repo stream's wiring: a ladder, which sends batches to disk while it
+  // believes the database is down, and learns that from the writer once a tick
+  class LadderStream extends StreamSubscriptionBase<any, { rows: number[] }> {
+    constructor() {
+      super(diskDb, 'wss://r15-ladder', {
+        name: 'r15',
+        method: ids.ComAtprotoSyncSubscribeRepos,
+        spec: diskSpec,
+        ladder: {},
+        writer: { maxAttempts: 1, flushIntervalMs: 60_000, probeIntervalMs: 150 },
+      })
+    }
+    protected eventTime() {
+      return null
+    }
+    protected async prepare(): Promise<null> {
+      return null
+    }
+  }
+  await check('an outage on a full disk is one gap, not one per batch', async () => {
+    disk.full = true
+    disk.inserts = 0
+    const s = new LadderStream() as any
+    s.writer.spill = await SpillWriter.create(spillDir, 'wss://r15-ladder')
+    const events: string[] = []
+    s.gaps = {
+      openGap: (reason: string) => { events.push(`open ${reason}`); return {} },
+      closeGap: () => { events.push('close') },
+    }
+    // what the 5 s ladder timer in run() does
+    const tick = () => {
+      s.ladder.update(0, s.writer.dbUnavailable)
+      s.trackDbAvailability()
+    }
+    for (let seq = 1; seq <= 12; seq++) {
+      await batch(s.writer, seq)
+      tick()
+    }
+    assert.deepEqual(events, ['open db_unavailable'])
+    assert.equal(disk.inserts, 1)
+    disk.full = false
+    await wait(200)
+    await batch(s.writer, 13)
+    assert.equal(s.writer.dbUnavailable, false)
+    // before the ladder's next tick, which still has the database down
+    await batch(s.writer, 14)
+    assert.equal(disk.inserts, 3, 'went to disk until the ladder caught up')
+    tick()
+    assert.deepEqual(events, ['open db_unavailable', 'close'])
+  })
+  await rm(spillDir, { recursive: true, force: true })
 
   console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
   process.exit(failures === 0 ? 0 : 1)

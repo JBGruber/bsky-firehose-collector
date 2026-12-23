@@ -31,6 +31,11 @@ export type WriterOptions = {
   spill?: SpillWriter | null
   /** true while the ladder wants batches to go to disk rather than to Postgres */
   shouldSpill?: () => boolean
+  /**
+   * While the database is known to be unavailable, how often one batch is sent
+   * to it anyway instead of to the spill file, to find out whether it is back.
+   */
+  probeIntervalMs?: number
 }
 
 export type Filler<B> = (buf: B) => void
@@ -53,6 +58,15 @@ export type Filler<B> = (buf: B) => void
  * makes that safe rather than a quiet hole is that the same condition opens a
  * `collection_gap` row naming the interval, and `dist/backfill.js` puts the rows
  * where they belong.
+ *
+ * Only rows written to Postgres show that the database is back (R1.5). A write
+ * of the cursor alone does not: on 11 Dec 2026, with the disk full, the
+ * one-row cursor update still succeeded while every insert failed, so each
+ * spilled batch declared the database recovered, the next batch went back to
+ * Postgres, failed three times and spilled again -- every 5 s, with a gap
+ * opened and closed each time. Since spilled batches no longer test the
+ * database, one batch every `probeIntervalMs` goes to Postgres instead while it
+ * is down, and is spilled like the rest if it fails.
  */
 export class BatchWriter<B> {
   private buf: B
@@ -67,6 +81,9 @@ export class BatchWriter<B> {
   /** set by the stream's init(): the directory has to be created first */
   public spill: SpillWriter | null
   private readonly shouldSpill: () => boolean
+  private readonly probeIntervalMs: number
+  /** when a batch last tried Postgres while it was known to be unavailable */
+  private lastProbeAt = 0
 
   /** set when a batch could not be written; the stream must resubscribe from the last committed cursor */
   public needsReset = false
@@ -76,7 +93,7 @@ export class BatchWriter<B> {
   public spilledBatches = 0
   /** so a database that is down does not log the same line every flush interval */
   private cursorWarned = false
-  /** true from a failed batch until the next write that succeeds */
+  /** true from a failed batch until rows are next written to Postgres */
   public dbUnavailable = false
   public lastFlushAt: number | null = null
   public committedSeq: number | null = null
@@ -95,6 +112,7 @@ export class BatchWriter<B> {
     this.maxAttempts = opts.maxAttempts ?? 3
     this.spill = opts.spill ?? null
     this.shouldSpill = opts.shouldSpill ?? (() => false)
+    this.probeIntervalMs = opts.probeIntervalMs ?? 30_000
   }
 
   get depth(): number {
@@ -169,10 +187,16 @@ export class BatchWriter<B> {
     eventAt: number | null,
     rows: number,
   ): Promise<void> {
-    // Rung 3 reached through lag: Postgres is healthy but cannot take the
-    // volume, so the rows go to disk and only the cursor -- one small upsert --
-    // still goes to the database.
-    if (rows > 0 && this.spill && this.shouldSpill()) {
+    // Straight to disk while the database is known to be down, except for one
+    // batch every probeIntervalMs, which tries Postgres to see if it is back --
+    // whatever the ladder says, or nothing would ever clear the flag. And rung
+    // 3 reached through lag: Postgres is healthy but cannot take the volume, so
+    // the rows go to disk and only the cursor -- one small upsert -- still goes
+    // to the database.
+    const probe =
+      this.dbUnavailable && Date.now() - this.lastProbeAt >= this.probeIntervalMs
+    const toDisk = !probe && (this.dbUnavailable || this.shouldSpill())
+    if (rows > 0 && this.spill && toDisk) {
       if (await this.spillBatch(batch, seq, rows)) {
         await this.commitCursorOnly(seq, eventAt)
         return
@@ -188,8 +212,12 @@ export class BatchWriter<B> {
         })
         this.rowsWritten += rows
         this.lastFlushAt = Date.now()
-        this.dbUnavailable = false
         this.cursorWarned = false
+        // a cursor written on its own proves nothing: see the class comment
+        if (rows > 0 && this.dbUnavailable) {
+          this.dbUnavailable = false
+          log(`${this.service}: database is back; ${rows} rows written`)
+        }
         if (seq !== null) {
           this.committedSeq = seq
           if (eventAt !== null) this.committedEventAt = eventAt
@@ -200,7 +228,10 @@ export class BatchWriter<B> {
           await wait(250 * 2 ** (attempt - 1))
           continue
         }
+        const wasUnavailable = this.dbUnavailable
         this.dbUnavailable = true
+        // a failed batch is itself a test, so the next probe is due from here
+        this.lastProbeAt = Date.now()
 
         // Bottom rung: the database is unreachable, so the batch goes to disk
         // instead. The cursor stays where it is -- it lives in the database that
@@ -208,11 +239,15 @@ export class BatchWriter<B> {
         // still within retention, and `on conflict do nothing` makes the overlap
         // free. The spill file is what survives when it is not.
         if (this.spill && (await this.spillBatch(batch, seq, rows))) {
-          logError(
-            `${this.service}: database unavailable after ${attempt} attempts; ` +
-              `${rows} rows written to the spill file instead`,
-            err,
-          )
+          // once, not once per probe
+          if (!wasUnavailable) {
+            logError(
+              `${this.service}: database unavailable after ${attempt} attempts; ` +
+                `${rows} rows written to the spill file instead, and one batch ` +
+                `every ${this.probeIntervalMs / 1000}s tries the database again`,
+              err,
+            )
+          }
           return
         }
 
@@ -259,7 +294,8 @@ export class BatchWriter<B> {
    * Advance the cursor past rows that went to disk. Best effort: if the database
    * refuses this too it is unavailable, the cursor stays put, and the relay
    * replays the range -- which is the right answer, since a replayed batch is
-   * deduplicated on arrival.
+   * deduplicated on arrival. Succeeding does not clear `dbUnavailable`: one
+   * small update can go through where an insert cannot (R1.5).
    */
   private async commitCursorOnly(
     seq: number | null,
@@ -270,16 +306,15 @@ export class BatchWriter<B> {
       await this.db.transaction().execute(async (trx) => {
         await upsertCursor(trx, this.service, seq, eventAt)
       })
-      this.dbUnavailable = false
       this.cursorWarned = false
       this.committedSeq = seq
       if (eventAt !== null) this.committedEventAt = eventAt
     } catch (err) {
       this.dbUnavailable = true
       // Attempted on every flush even while the database is known to be down --
-      // it is one tiny upsert, and succeeding is how recovery is noticed. Logged
-      // only on the transition, or it would be a line every flush interval for
-      // as long as the outage lasts.
+      // it is one tiny upsert, and it lets the cursor follow the spilled rows.
+      // Logged only on the transition, or it would be a line every flush
+      // interval for as long as the outage lasts.
       if (!this.cursorWarned) {
         this.cursorWarned = true
         logError(

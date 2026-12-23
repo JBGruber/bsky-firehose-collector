@@ -47,6 +47,10 @@ services:
       # the process, retrying with backoff up to this delay, while /health
       # reports "waiting for database". The collector exits only on SIGTERM.
       COLLECTOR_DB_RETRY_MAX_DELAY_MS: 30000
+      # R1.5: while the database cannot be written to, batches go straight to
+      # the spill file, and one batch this often tries the database again. Only
+      # rows written there count as the database being back.
+      COLLECTOR_DB_PROBE_MS: 30000
     # only for the first `up`: once running, the collector rides out the
     # database going away by itself
     depends_on:

@@ -129,8 +129,13 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
         })
       : null
     this.writer = new BatchWriter(db, service, opts.spec, {
+      probeIntervalMs: envInt('COLLECTOR_DB_PROBE_MS', 30_000),
       ...opts.writer,
-      shouldSpill: () => this.ladder?.spilling ?? false,
+      // Lag alone. Whether the database is down is the writer's own call (R1.5):
+      // the ladder learns it from the writer one tick later, and asking it
+      // would keep batches going to disk for that tick after the database is
+      // back.
+      shouldSpill: () => this.ladder?.lagName === 'spill',
     })
   }
 
