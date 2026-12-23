@@ -13,7 +13,7 @@ import { DeadLetter, DeadLetterWriter } from './deadLetter.js'
 import { dropReason, recordDrop, recordRecovery } from './drops.js'
 import { Gap, GapRecorder } from './gaps.js'
 import { FallbackLadder, LadderName, LadderOptions } from './ladder.js'
-import { SpillWriter } from './spill.js'
+import { SpillWriter, spillFloorBytes } from './spill.js'
 
 export type StreamStats = {
   name: string
@@ -33,6 +33,16 @@ export type StreamStats = {
   mode: LadderName
   /** rows written to the spill file rather than to Postgres */
   spilledRows: number
+  /**
+   * R2.2a: the most recent spill write was refused because free space is below
+   * `COLLECTOR_SPILL_FLOOR_GB`. Together with `dbUnavailable`, nothing is being
+   * saved, and the stream is relying on the relay's 72 h.
+   */
+  spillBelowFloor: boolean
+  /** batches the spill file refused because of the floor, since startup */
+  spillRefused: number
+  /** free space the most recent spill write found; null before the first */
+  spillFreeBytes: number | null
   dbUnavailable: boolean
   /** events kept whole in the dead-letter file, all or part of them not stored */
   deadLettered: number
@@ -214,7 +224,9 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
   async init(): Promise<void> {
     if (this.dataDir && !this.filesReady) {
       this.filesReady = true
-      this.writer.spill = await SpillWriter.create(this.dataDir, this.service)
+      this.writer.spill = await SpillWriter.create(this.dataDir, this.service, {
+        floorBytes: spillFloorBytes(),
+      })
       this.deadLetters = await DeadLetterWriter.create(
         this.dataDir,
         this.service,
@@ -690,6 +702,9 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       committedSeq: this.writer.committedSeq,
       mode: this.ladder?.name ?? 'normal',
       spilledRows: this.writer.spilledRows,
+      spillBelowFloor: this.writer.spill?.belowFloor ?? false,
+      spillRefused: this.writer.spill?.refusedBatches ?? 0,
+      spillFreeBytes: this.writer.spill?.freeBytes ?? null,
       dbUnavailable: this.writer.dbUnavailable,
       deadLettered: this.deadLettered,
       deadLetterLost: this.deadLetterLost,

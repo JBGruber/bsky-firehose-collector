@@ -201,7 +201,8 @@ export class BatchWriter<B> {
         await this.commitCursorOnly(seq, eventAt)
         return
       }
-      // the disk failed too; the database is the only thing left to try
+      // the disk failed too, or is at its floor (R2.2a); the database is the
+      // only thing left to try
     }
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
@@ -254,11 +255,15 @@ export class BatchWriter<B> {
         // The batch is lost, but the cursor was not advanced with it, so the
         // data is still upstream. Signal a resubscribe from the committed
         // cursor rather than letting a later batch advance the cursor past it.
+        // With the spill file at its disk floor, this is how the stream waits
+        // for the database: each reconnect backs off further, and the relay
+        // holds the range meanwhile.
         this.flushErrors++
         this.needsReset = true
         logError(
-          `dropping batch of ${rows} rows for ${this.service} after ${attempt} attempts; ` +
-            `rewinding to cursor ${this.committedSeq ?? 'head'}`,
+          `dropping batch of ${rows} rows for ${this.service} after ${attempt} attempts` +
+            (this.spill?.belowFloor ? ' (the spill file is at its disk floor)' : '') +
+            `; rewinding to cursor ${this.committedSeq ?? 'head'}`,
           err,
         )
         return

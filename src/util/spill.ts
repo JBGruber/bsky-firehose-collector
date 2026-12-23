@@ -1,6 +1,38 @@
-import { mkdir, open, readdir, FileHandle } from 'fs/promises'
+import { mkdir, open, readdir, statfs, FileHandle } from 'fs/promises'
 import { join } from 'path'
-import { log, logError } from './common.js'
+import { envInt, log, logError } from './common.js'
+
+const GiB = 1024 ** 3
+
+/**
+ * R2.2a -- the free space below which nothing more is spilled:
+ * `COLLECTOR_SPILL_FLOOR_GB`, in GiB as `df -h` counts them, default 100.
+ */
+export const spillFloorBytes = (): number =>
+  Math.max(0, envInt('COLLECTOR_SPILL_FLOOR_GB', 100)) * GiB
+
+/**
+ * Space on the filesystem holding `dir` that a process without root can still
+ * use. `bavail` rather than `bfree`: ext4 keeps 5% of its blocks for root, and
+ * Postgres runs as uid 999, so the reserve is space Postgres cannot have. On
+ * 11 Dec 2026 the collector, running as root, kept writing into it after
+ * Postgres no longer could (L1b).
+ */
+export const freeBytes = async (dir: string): Promise<number> => {
+  const fs = await statfs(dir)
+  return fs.bavail * fs.bsize
+}
+
+export type SpillOptions = {
+  /**
+   * Refuse to write once less than this is free on the spill directory's
+   * filesystem. 0, the default, means no floor; the streams pass
+   * `spillFloorBytes()`.
+   */
+  floorBytes?: number
+  /** how free space is measured; replaceable for the checks */
+  freeBytes?: (dir: string) => Promise<number>
+}
 
 /**
  * The bottom rung of the fallback ladder (Part D): rows that cannot go to
@@ -26,6 +58,13 @@ import { log, logError } from './common.js'
  * `seq` is the cursor the batch covers. It is not advanced in `sub_state` while
  * spilling, so the relay replays the same range if it is still within retention
  * -- the spill file is the copy that survives when it is not.
+ *
+ * R2.2a -- the fallback must never be what fills the disk. The spill file sits
+ * on the same filesystem as Postgres, and on 11 Dec 2026 it helped take the
+ * last space Postgres needed for WAL and checkpoints, which turned "cannot
+ * extend a table" into a PANIC loop (L1b). So free space is measured before
+ * every write, and below `floorBytes` the write is refused. A refused batch is
+ * not lost: the cursor does not move past it, and the relay replays it.
  */
 export class SpillWriter {
   private handle: FileHandle | null = null
@@ -33,14 +72,27 @@ export class SpillWriter {
   /** writes are chained rather than concurrent: NDJSON tolerates no interleaving */
   private queue: Promise<void> = Promise.resolve()
   private warned = false
+  private statfsWarned = false
+  private readonly floorBytes: number
+  private readonly measure: (dir: string) => Promise<number>
 
   public linesWritten = 0
   public rowsWritten = 0
+  /** free space found by the most recent write; null before the first */
+  public freeBytes: number | null = null
+  /** the most recent write was refused because of the floor */
+  public belowFloor = false
+  /** batches refused because of the floor, since startup */
+  public refusedBatches = 0
 
   private constructor(
     private dir: string,
     private service: string,
-  ) {}
+    opts: SpillOptions,
+  ) {
+    this.floorBytes = opts.floorBytes ?? 0
+    this.measure = opts.freeBytes ?? freeBytes
+  }
 
   /**
    * A spill directory that cannot be created disables spilling rather than
@@ -50,8 +102,9 @@ export class SpillWriter {
   static async create(
     dir: string,
     service: string,
+    opts: SpillOptions = {},
   ): Promise<SpillWriter | null> {
-    const writer = new SpillWriter(dir, service)
+    const writer = new SpillWriter(dir, service, opts)
     try {
       await mkdir(dir, { recursive: true })
     } catch (err) {
@@ -62,7 +115,12 @@ export class SpillWriter {
       )
       return null
     }
-    log(`${service}: disk fallback ready at ${writer.path(today())}`)
+    log(
+      `${service}: disk fallback ready at ${writer.path(today())}` +
+        (writer.floorBytes > 0
+          ? `; it stops below ${gib(writer.floorBytes)} free`
+          : '; no free-space floor'),
+    )
     return writer
   }
 
@@ -76,6 +134,8 @@ export class SpillWriter {
    * Append one batch. Resolves true only once the bytes are on the platter:
    * the caller is entitled to treat a spilled batch as durable and move past
    * it, so an unsynced write would be a worse lie than not spilling at all.
+   * Resolves false if the write failed, or was refused because free space is
+   * below the floor (then `belowFloor` is true).
    */
   async write(payload: {
     seq: number | null
@@ -98,6 +158,9 @@ export class SpillWriter {
 
     let ok = false
     this.queue = this.queue.then(async () => {
+      // inside the queue, so a write waiting behind another sees the space
+      // that one left
+      if (!(await this.aboveFloor(rows))) return
       try {
         const handle = await this.file()
         await handle.write(line)
@@ -123,6 +186,59 @@ export class SpillWriter {
     await this.reopen()
   }
 
+  /**
+   * Whether there is room to write. Logged once when free space falls below
+   * the floor and once when it is back above it, not once per batch.
+   *
+   * If free space cannot be measured, the write goes ahead: a directory that
+   * cannot be read this way will most likely refuse the write too, which is
+   * handled, and a broken measurement must not take away the fallback.
+   */
+  private async aboveFloor(rows: number): Promise<boolean> {
+    if (this.floorBytes <= 0) return true
+    let free: number
+    try {
+      free = await this.measure(this.dir)
+      this.statfsWarned = false
+    } catch (err) {
+      if (!this.statfsWarned) {
+        this.statfsWarned = true
+        logError(
+          `${this.service}: could not measure free space in ${this.dir}; ` +
+            `spilling without the floor until it can be`,
+          err,
+        )
+      }
+      return true
+    }
+    this.freeBytes = free
+    if (free >= this.floorBytes) {
+      if (this.belowFloor) {
+        this.belowFloor = false
+        log(
+          `${this.service}: ${gib(free)} free in ${this.dir} again, above the ` +
+            `spill floor of ${gib(this.floorBytes)}; spilling resumes ` +
+            `(${this.refusedBatches} batch(es) were refused meanwhile)`,
+        )
+      }
+      return true
+    }
+    this.refusedBatches++
+    if (!this.belowFloor) {
+      this.belowFloor = true
+      logError(
+        `${this.service}: only ${gib(free)} free in ${this.dir}, below the spill ` +
+          `floor of ${gib(this.floorBytes)}; batches are no longer written to ` +
+          `the spill file, so that Postgres keeps that space. While the ` +
+          `database cannot be written to either, the stream waits and replays ` +
+          `from its committed cursor, which works only while the relay still ` +
+          `holds that range (72 h). Free space on the disk, or add more ` +
+          `(refused a batch of ${rows} rows)`,
+      )
+    }
+    return false
+  }
+
   private async file(): Promise<FileHandle> {
     const day = today()
     if (this.handle && this.openDay === day) return this.handle
@@ -144,6 +260,8 @@ export class SpillWriter {
 
 const today = (): string =>
   new Date().toISOString().slice(0, 10).replace(/-/g, '')
+
+const gib = (bytes: number): string => `${(bytes / GiB).toFixed(1)} GiB`
 
 /**
  * Spill files still sitting in the data directory. Anything listed here is data

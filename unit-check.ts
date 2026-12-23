@@ -20,7 +20,7 @@ import {
 } from './src/util/subscription.js'
 import { lexicons, ids } from './src/lexicon/lexicons.js'
 import { CID } from 'multiformats/cid'
-import { SpillWriter, pendingSpillFiles } from './src/util/spill.js'
+import { SpillWriter, pendingSpillFiles, spillFloorBytes } from './src/util/spill.js'
 import { DeadLetterWriter } from './src/util/deadLetter.js'
 import { FirehoseSubscription } from './src/subscription.js'
 import { BlockMap, blocksToCarFile } from '@atproto/repo'
@@ -1197,6 +1197,141 @@ const run = async () => {
     assert.equal(disk.inserts, 3, 'went to disk until the ladder caught up')
     tick()
     assert.deepEqual(events, ['open db_unavailable', 'close'])
+  })
+
+  console.log('R2.2a -- the spill file stops at a disk floor')
+  const space = { free: 0, measured: 0, fail: false }
+  const floorSpill = (service: string) =>
+    SpillWriter.create(spillDir, service, {
+      floorBytes: 1_000,
+      freeBytes: async () => {
+        space.measured++
+        if (space.fail) throw new Error('statfs failed')
+        return space.free
+      },
+    })
+  const spillLines = (service: string) => {
+    const slug = service.replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '')
+    return readdirSync(spillDir)
+      .filter((name) => name.startsWith(`spill-${slug}-`))
+      .reduce((n, name) => n + readFileSync(join(spillDir, name), 'utf8').split('\n').length - 1, 0)
+  }
+  // console.error, counted rather than printed, for the lines that should
+  // appear once per crossing of the floor and not once per batch
+  const countingErrors = async (fn: () => Promise<void>): Promise<string[]> => {
+    const lines: string[] = []
+    const original = console.error
+    console.error = (...args: unknown[]) => { lines.push(String(args[0])) }
+    try {
+      await fn()
+    } finally {
+      console.error = original
+    }
+    return lines
+  }
+  await check('defaults to 100 GiB, and COLLECTOR_SPILL_FLOOR_GB=0 turns it off', () => {
+    delete process.env.COLLECTOR_SPILL_FLOOR_GB
+    assert.equal(spillFloorBytes(), 100 * 1024 ** 3)
+    process.env.COLLECTOR_SPILL_FLOOR_GB = '0'
+    assert.equal(spillFloorBytes(), 0)
+    process.env.COLLECTOR_SPILL_FLOOR_GB = '250'
+    assert.equal(spillFloorBytes(), 250 * 1024 ** 3)
+    delete process.env.COLLECTOR_SPILL_FLOOR_GB
+  })
+  await check('measures before every write; refuses below the floor, writes above it', async () => {
+    const w = (await floorSpill('wss://r22a-floor'))!
+    const one = { seq: 1, tables: { post: [{ uri: 'at://a' }] } }
+    space.free = 999
+    space.measured = 0
+    const errors = await countingErrors(async () => {
+      assert.equal(await w.write(one), false)
+      assert.equal(await w.write(one), false)
+      assert.equal(await w.write(one), false)
+    })
+    assert.equal(space.measured, 3)
+    assert.equal(spillLines('wss://r22a-floor'), 0, 'nothing reached the file')
+    assert.equal(w.belowFloor, true)
+    assert.equal(w.refusedBatches, 3)
+    assert.equal(w.freeBytes, 999)
+    assert.equal(errors.filter((l) => l.includes('below the spill floor')).length, 1, errors.join('\n'))
+    space.free = 1_000
+    assert.equal(await w.write(one), true)
+    assert.equal(w.belowFloor, false)
+    assert.equal(spillLines('wss://r22a-floor'), 1)
+    await w.close()
+  })
+  await check('free space that cannot be measured does not take the fallback away', async () => {
+    const w = (await floorSpill('wss://r22a-statfs'))!
+    space.fail = true
+    try {
+      await countingErrors(async () => {
+        assert.equal(await w.write({ seq: 1, tables: { post: [{ uri: 'at://a' }] } }), true)
+      })
+    } finally {
+      space.fail = false
+    }
+    assert.equal(spillLines('wss://r22a-statfs'), 1)
+    await w.close()
+  })
+  await check('the real statfs: a floor larger than the disk refuses, no floor writes', async () => {
+    const huge = (await SpillWriter.create(spillDir, 'wss://r22a-real', { floorBytes: 2 ** 60 }))!
+    await countingErrors(async () => {
+      assert.equal(await huge.write({ seq: 1, tables: { post: [{ uri: 'at://a' }] } }), false)
+    })
+    assert.ok((huge.freeBytes ?? 0) > 0, `measured ${huge.freeBytes}`)
+    assert.equal(huge.belowFloor, true)
+    await huge.close()
+    const none = (await SpillWriter.create(spillDir, 'wss://r22a-none'))!
+    assert.equal(await none.write({ seq: 1, tables: { post: [{ uri: 'at://a' }] } }), true)
+    assert.equal(none.freeBytes, null, 'no floor, so nothing to measure')
+    await none.close()
+  })
+  const floorWriter = async (service: string, opts: { shouldSpill?: () => boolean } = {}) =>
+    new BatchWriter(diskDb, service, diskSpec, {
+      spill: await floorSpill(service),
+      maxAttempts: 1,
+      flushIntervalMs: 60_000,
+      probeIntervalMs: 60_000,
+      ...opts,
+    })
+  await check('database down and disk at the floor: nothing spilled, cursor held, stream rewinds', async () => {
+    disk.full = true
+    disk.cursors = 0
+    space.free = 10
+    const w = await floorWriter('wss://r22a-down')
+    await countingErrors(async () => {
+      await batch(w, 1)
+    })
+    assert.equal(w.needsReset, true, 'the stream must replay this range from the relay')
+    assert.equal(w.dbUnavailable, true)
+    assert.equal(w.spilledRows, 0)
+    assert.equal(w.committedSeq, null, 'the cursor did not move past rows stored nowhere')
+    assert.equal(disk.cursors, 0)
+    assert.equal(w.spill!.belowFloor, true)
+    assert.equal(spillLines('wss://r22a-down'), 0)
+    // the loop resets the writer and reconnects; more space has been found
+    w.reset()
+    space.free = 5_000
+    await batch(w, 1)
+    assert.equal(w.needsReset, false)
+    assert.equal(w.spilledRows, 1, 'spilling resumes above the floor')
+    assert.equal(w.committedSeq, 1)
+    assert.equal(w.spill!.belowFloor, false)
+  })
+  await check('disk at the floor while lag wants to spill: the rows go to Postgres', async () => {
+    disk.full = false
+    disk.inserts = 0
+    space.free = 10
+    const w = await floorWriter('wss://r22a-lag', { shouldSpill: () => true })
+    await countingErrors(async () => {
+      await batch(w, 1)
+    })
+    assert.equal(disk.inserts, 1)
+    assert.equal(w.rowsWritten, 1)
+    assert.equal(w.dbUnavailable, false)
+    assert.equal(w.needsReset, false)
+    assert.equal(w.committedSeq, 1)
+    assert.equal(spillLines('wss://r22a-lag'), 0)
   })
   await rm(spillDir, { recursive: true, force: true })
 

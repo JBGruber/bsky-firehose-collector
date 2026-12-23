@@ -51,6 +51,11 @@ services:
       # the spill file, and one batch this often tries the database again. Only
       # rows written there count as the database being back.
       COLLECTOR_DB_PROBE_MS: 30000
+      # R2.2a: below this much free space (GiB) on the data volume's
+      # filesystem, nothing more goes to the spill file, so the fallback can
+      # never take the space Postgres needs. A batch that neither Postgres nor
+      # the spill file takes is replayed from the relay instead.
+      COLLECTOR_SPILL_FLOOR_GB: 100
     # only for the first `up`: once running, the collector rides out the
     # database going away by itself
     depends_on:

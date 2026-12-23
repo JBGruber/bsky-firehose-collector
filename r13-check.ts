@@ -96,6 +96,10 @@ const start = async (dbProxyPort: number, healthPort: number, dataDir: string, l
     // R1.5: a database that is back is noticed by the next probe; well inside
     // the 30s the check allows for it
     COLLECTOR_DB_PROBE_MS: '5000',
+    // R2.2a: off by default, since this is about the database and the floor
+    // would refuse every spill on a machine with under 100 GiB free. Set
+    // R13_SPILL_FLOOR_GB above the free space to run the outage at the floor.
+    COLLECTOR_SPILL_FLOOR_GB: process.env.R13_SPILL_FLOOR_GB ?? '0',
     COLLECTOR_STATS_INTERVAL_MS: '5000',
     // lag must not move anything to disk here: this is about the database
     COLLECTOR_SHED_LIKES_LAG_MS: '864000000',
