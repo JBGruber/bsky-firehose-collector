@@ -1,6 +1,6 @@
 import assert from 'assert'
 import { rm, mkdtemp } from 'fs/promises'
-import { readFileSync, writeFileSync } from 'fs'
+import { readdirSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { wait } from './src/util/common.js'
@@ -11,10 +11,23 @@ import {
   dropReason,
   recoveryStats,
 } from './src/util/drops.js'
-import { isPost, isLike } from './src/util/subscription.js'
+import {
+  isPost,
+  isLike,
+  getOpsByType,
+  StreamSubscriptionBase,
+} from './src/util/subscription.js'
 import { lexicons, ids } from './src/lexicon/lexicons.js'
 import { CID } from 'multiformats/cid'
 import { SpillWriter, pendingSpillFiles } from './src/util/spill.js'
+import { DeadLetterWriter } from './src/util/deadLetter.js'
+import { FirehoseSubscription } from './src/subscription.js'
+import { BlockMap, blocksToCarFile } from '@atproto/repo'
+import { jsonToLex } from '@atproto/lexicon'
+// not direct dependencies, but always installed with @atproto/repo; only
+// needed here, to build commits the way a PDS would
+import { cidForCbor } from '@atproto/lex-data'
+import { encode } from '@atproto/lex-cbor'
 
 let failures = 0
 const check = (name: string, fn: () => void | Promise<void>) =>
@@ -317,6 +330,252 @@ const run = async () => {
     assert.equal(w, null)
   })
   await rm(dir, { recursive: true, force: true })
+
+  console.log('R1.1 -- a bad event is set aside, never replayed')
+  const ts = '2026-12-23T12:00:00.000Z'
+  const goodPost = { $type: ids.AppBskyFeedPost, text: 'fixture', createdAt: ts }
+  const fixtureCid = await cidForCbor(encode(goodPost))
+  const goodLike = {
+    $type: ids.AppBskyFeedLike,
+    subject: { uri: 'at://did:example:fixture/app.bsky.feed.post/x', cid: fixtureCid.toString() },
+    createdAt: ts,
+  }
+  const goodRepost = { ...goodLike, $type: ids.AppBskyFeedRepost }
+  // A CBOR map header and key with the value missing, from the regression
+  // tests of the 3 Nov repair: it reaches the decode error seen in September.
+  const broken = Uint8Array.from([0xa1, 0x61, 0x61])
+  type OpSpec = { collection: string; action?: string; record?: unknown; bytes?: Uint8Array }
+  const commit = async (specs: OpSpec[], opts: { seq?: number; car?: Uint8Array } = {}) => {
+    const blocks = new BlockMap()
+    const ops: { action: string; path: string; cid: unknown }[] = []
+    for (const [i, spec] of specs.entries()) {
+      const action = spec.action ?? 'create'
+      let cid = null
+      if (action !== 'delete') {
+        const bytes = spec.bytes ?? encode(spec.record ?? goodPost)
+        cid = await cidForCbor(bytes)
+        blocks.set(cid, bytes)
+      }
+      ops.push({ action, path: `${spec.collection}/${i}`, cid })
+    }
+    return {
+      $type: 'com.atproto.sync.subscribeRepos#commit',
+      seq: opts.seq ?? 101,
+      rebase: false,
+      tooBig: false,
+      repo: 'did:example:fixture',
+      commit: fixtureCid,
+      rev: '3lu2puy3iwbuj',
+      since: null,
+      blocks: opts.car ?? (await blocksToCarFile(null, blocks)),
+      ops,
+      blobs: [],
+      time: ts,
+    } as any
+  }
+
+  await check('an undecodable post costs only itself, not its siblings', async () => {
+    const before = dropStats().total
+    const ops = await getOpsByType(
+      await commit([
+        { collection: ids.AppBskyFeedPost, bytes: broken },
+        { collection: ids.AppBskyFeedPost },
+        { collection: ids.AppBskyFeedPost, action: 'update' },
+        { collection: ids.AppBskyFeedPost, action: 'delete' },
+        { collection: ids.AppBskyFeedLike, record: goodLike },
+        { collection: ids.AppBskyFeedRepost, record: goodRepost },
+      ]),
+    )
+    assert.deepEqual(
+      ops.undecodable.map((u) => u.path),
+      [`${ids.AppBskyFeedPost}/0`],
+    )
+    assert.match(ops.undecodable[0].error, /CBOR decode error/)
+    assert.equal(ops.posts.creates.length, 1)
+    assert.equal(ops.posts.creates[0].record.text, 'fixture')
+    assert.equal(ops.posts.updates.length, 1)
+    assert.equal(ops.posts.deletes.length, 1)
+    assert.equal(ops.likes.creates.length, 1)
+    assert.equal(ops.reposts.creates.length, 1)
+    assert.equal(dropStats().total - before, 1)
+  })
+  await check('a record outside the stored collections is never decoded', async () => {
+    const before = dropStats().total
+    const ops = await getOpsByType(
+      await commit([
+        { collection: 'dev.knotless.ref', bytes: broken },
+        { collection: ids.AppBskyFeedPost },
+      ]),
+    )
+    assert.equal(ops.undecodable.length, 0)
+    assert.equal(ops.posts.creates.length, 1)
+    assert.equal(dropStats().total - before, 0)
+  })
+  await check('a like or repost update is skipped without being decoded', async () => {
+    const ops = await getOpsByType(
+      await commit([
+        { collection: ids.AppBskyFeedLike, action: 'update', bytes: broken },
+        { collection: ids.AppBskyFeedRepost, action: 'update', bytes: broken },
+      ]),
+    )
+    assert.equal(ops.undecodable.length, 0)
+    assert.equal(ops.likes.creates.length + ops.reposts.creates.length, 0)
+  })
+  await check('a commit with a broken CAR keeps its deletions', async () => {
+    const deletesOnly = await getOpsByType(
+      await commit(
+        [
+          { collection: ids.AppBskyFeedPost, action: 'delete' },
+          { collection: ids.AppBskyFeedLike, action: 'delete' },
+        ],
+        { car: broken },
+      ),
+    )
+    assert.equal(deletesOnly.posts.deletes.length, 1)
+    assert.equal(deletesOnly.likes.deletes.length, 1)
+    assert.equal(deletesOnly.undecodable.length, 0, 'the CAR is never read')
+
+    const mixed = await getOpsByType(
+      await commit(
+        [
+          { collection: ids.AppBskyFeedPost },
+          { collection: ids.AppBskyFeedPost },
+          { collection: ids.AppBskyFeedPost, action: 'delete' },
+        ],
+        { car: broken },
+      ),
+    )
+    assert.equal(mixed.posts.deletes.length, 1)
+    assert.equal(mixed.undecodable.length, 2, 'each create fails on its own')
+  })
+
+  const dlDir = await mkdtemp(join(tmpdir(), 'deadletter-test-'))
+  const dlLines = (service: string) => {
+    const name = readdirSync(dlDir).find(
+      (n) => n.startsWith(`deadletter-${service}-`) && n.endsWith('.ndjson'),
+    )
+    if (!name) return []
+    return readFileSync(join(dlDir, name), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+  }
+  await check('keeps the whole event, blocks included, in a form that reads back', async () => {
+    const evt = await commit([{ collection: ids.AppBskyFeedPost, bytes: broken }], { seq: 7 })
+    const w = await DeadLetterWriter.create(dlDir, 'wss://full', 1024 ** 3)
+    assert.equal(
+      await w!.write({ stream: 'repo', seq: 7, error: new Error('boom'), event: evt }),
+      'kept',
+    )
+    await w!.close()
+    const [line] = dlLines('wss-full')
+    assert.equal(line.v, 1)
+    assert.equal(line.seq, 7)
+    assert.equal(line.error, 'boom')
+    assert.equal(line.partial, false)
+    assert.equal(line.truncated, false)
+    const back = jsonToLex(line.event) as any
+    assert.deepEqual(Buffer.from(back.blocks), Buffer.from(evt.blocks))
+    assert.equal(String(back.ops[0].cid), String(evt.ops[0].cid))
+    assert.equal(back.repo, evt.repo)
+    assert.equal(back.time, evt.time)
+  })
+  await check('past the daily budget, keeps the ops but not the blocks', async () => {
+    const evt = await commit([{ collection: ids.AppBskyFeedPost }], { seq: 8 })
+    const w = await DeadLetterWriter.create(dlDir, 'wss://small', 10)
+    assert.equal(
+      await w!.write({ stream: 'repo', seq: 8, error: new Error('boom'), event: evt }),
+      'truncated',
+    )
+    await w!.close()
+    const [line] = dlLines('wss-small')
+    assert.equal(line.truncated, true)
+    assert.equal(line.event.blocks, null)
+    assert.equal(line.event.ops[0].path, `${ids.AppBskyFeedPost}/0`)
+    assert.equal(typeof line.event.ops[0].cid.$link, 'string')
+  })
+  await check('the budget counts what an earlier run already wrote today', async () => {
+    const evt = await commit([{ collection: ids.AppBskyFeedPost }], { seq: 9 })
+    const first = await DeadLetterWriter.create(dlDir, 'wss://restart', 1024 ** 3)
+    assert.equal(await first!.write({ stream: 'repo', seq: 9, error: 'x', event: evt }), 'kept')
+    await first!.close()
+    const size = Buffer.byteLength(readFileSync(join(dlDir, readdirSync(dlDir).find((n) => n.includes('wss-restart'))!)))
+    const second = await DeadLetterWriter.create(dlDir, 'wss://restart', size + 100)
+    assert.equal(await second!.write({ stream: 'repo', seq: 9, error: 'x', event: evt }), 'truncated')
+    await second!.close()
+  })
+  await check('an unusable directory gives no writer instead of throwing', async () => {
+    const blocker = join(dlDir, 'not-a-dir')
+    writeFileSync(blocker, 'x')
+    assert.equal(await DeadLetterWriter.create(join(blocker, 'sub'), 'wss://x', 1), null)
+  })
+
+  // Never connected and never flushed: the database is a stub, and every check
+  // ends with writer.reset() so no flush timer fires against it.
+  const fakeDb = {} as any
+  class ThrowingStream extends StreamSubscriptionBase<any, { rows: number[] }> {
+    constructor() {
+      super(fakeDb, 'wss://throwing', {
+        name: 'throwing',
+        method: ids.ComAtprotoSyncSubscribeRepos,
+        spec: {
+          empty: () => ({ rows: [] }),
+          size: (b) => b.rows.length,
+          write: async () => {},
+          tables: (b) => ({ t: b.rows }),
+        },
+      })
+    }
+    protected eventTime() {
+      return null
+    }
+    protected async prepare(): Promise<null> {
+      throw new Error('prepare blew up')
+    }
+  }
+  await check('an exception in prepare() moves the cursor on instead of resubscribing', async () => {
+    const s = new ThrowingStream() as any
+    s.deadLetters = await DeadLetterWriter.create(dlDir, 'wss://throwing', 1024 ** 3)
+    await s.handle({ seq: 555, time: ts })
+    await s.handle({ seq: 556, time: ts })
+    assert.equal(s.writer.pendingSeq, 556, 'both seqs reach the writer, so the cursor passes them')
+    assert.equal(s.stats().deadLettered, 2)
+    assert.equal(s.stats().deadLetterLost, 0)
+    s.writer.reset()
+    await s.deadLetters.close()
+    assert.deepEqual(dlLines('wss-throwing').map((l) => l.seq), [555, 556])
+  })
+  await check('without a dead-letter file the event is still skipped, and counted as lost', async () => {
+    const s = new ThrowingStream() as any
+    await s.handle({ seq: 557, time: ts })
+    assert.equal(s.writer.pendingSeq, 557)
+    assert.equal(s.stats().deadLetterLost, 1)
+    s.writer.reset()
+  })
+  await check('a commit with one undecodable post stores the rest and keeps a copy', async () => {
+    const s = new FirehoseSubscription(fakeDb, 'wss://firehose', { dataDir: null }) as any
+    s.deadLetters = await DeadLetterWriter.create(dlDir, 'wss://firehose', 1024 ** 3)
+    await s.handle(
+      await commit(
+        [
+          { collection: ids.AppBskyFeedPost, bytes: broken },
+          { collection: ids.AppBskyFeedPost },
+          { collection: ids.AppBskyFeedPost, action: 'delete' },
+        ],
+        { seq: 600 },
+      ),
+    )
+    assert.equal(s.writer.pendingSeq, 600)
+    assert.equal(s.writer.buf.posts.length, 1)
+    assert.equal(s.writer.buf.postDeletions.length, 1)
+    assert.equal(s.stats().deadLettered, 1)
+    s.writer.reset()
+    await s.deadLetters.close()
+    const [line] = dlLines('wss-firehose')
+    assert.equal(line.partial, true)
+    assert.deepEqual(line.failedOps.map((op: any) => op.path), [`${ids.AppBskyFeedPost}/0`])
+  })
+  await rm(dlDir, { recursive: true, force: true })
 
   console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
   process.exit(failures === 0 ? 0 : 1)

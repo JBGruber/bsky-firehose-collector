@@ -153,3 +153,9 @@ data/
 *.ndjson
 *.ndjson.done
 plan.md
+
+# rendered quarto reports (scripts/collection-status.qmd)
+*.html
+*_files/
+yining/
+background/

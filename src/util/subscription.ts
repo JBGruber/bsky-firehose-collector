@@ -9,6 +9,7 @@ import { Commit } from '../lexicon/types/com/atproto/sync/subscribeRepos.js'
 import { Database } from '../db/index.js'
 import { BatchSpec, BatchWriter, Filler, WriterOptions } from './batchWriter.js'
 import { backoffDelay, envInt, log, logError, wait } from './common.js'
+import { DeadLetter, DeadLetterWriter } from './deadLetter.js'
 import { dropReason, recordDrop, recordRecovery } from './drops.js'
 import { Gap, GapRecorder } from './gaps.js'
 import { FallbackLadder, LadderName, LadderOptions } from './ladder.js'
@@ -33,6 +34,10 @@ export type StreamStats = {
   /** rows written to the spill file rather than to Postgres */
   spilledRows: number
   dbUnavailable: boolean
+  /** events kept whole in the dead-letter file, all or part of them not stored */
+  deadLettered: number
+  /** the same, but kept without their blocks (budget used up) or not kept at all */
+  deadLetterLost: number
   openGaps: { reason: string; startedAt: string; detail: string | null }[]
 }
 
@@ -79,6 +84,12 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
   private dbGap: Gap | null = null
   private ladderTimer: NodeJS.Timeout | null = null
   private readonly dataDir: string | null
+
+  private deadLetters: DeadLetterWriter | null = null
+  private deadLettered = 0
+  private deadLetterLost = 0
+  /** reasons already logged, so a failure that repeats is counted, not logged */
+  private deadLetterReasons = new Set<string>()
 
   constructor(
     public db: Database,
@@ -160,6 +171,11 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
   async init(): Promise<void> {
     if (this.dataDir) {
       this.writer.spill = await SpillWriter.create(this.dataDir, this.service)
+      this.deadLetters = await DeadLetterWriter.create(
+        this.dataDir,
+        this.service,
+        envInt('COLLECTOR_DEADLETTER_MAX_BYTES_PER_DAY', 1024 ** 3),
+      )
     }
 
     const state = await this.readSubState()
@@ -339,9 +355,61 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       this.resumeGap = null
     }
 
-    const fill = await this.prepare(evt)
+    // R1.1: an event that cannot be prepared is set aside, never retried. Letting
+    // the exception out ended the connection, the resubscribe started from the
+    // committed cursor -- which is before this event -- and the same event failed
+    // again, forever (September, November). Only a failed database write may
+    // rewind the stream now; that is the `needsReset` path in loop().
+    let fill: Filler<Buf> | null = null
+    try {
+      fill = await this.prepare(evt)
+    } catch (err) {
+      await this.deadLetter(evt, err)
+    }
     // still recorded even when there is nothing to store, so the cursor keeps up
     await this.writer.add(fill ?? noop, seq, time)
+  }
+
+  /**
+   * Keep a copy of an event that could not be processed, so the cursor can move
+   * past it without losing it. `failedOps` is for an event whose other records
+   * were still stored -- see getOpsByType.
+   */
+  protected async deadLetter(
+    evt: Evt,
+    err: unknown,
+    failedOps?: DeadLetter['failedOps'],
+  ): Promise<void> {
+    const seq = seqOf(evt)
+    const result = this.deadLetters
+      ? await this.deadLetters.write({
+          stream: this.name,
+          seq,
+          error: err,
+          failedOps,
+          event: evt,
+        })
+      : 'failed'
+    if (result === 'kept') this.deadLettered++
+    else this.deadLetterLost++
+
+    const reason = dropReason(`${this.name} event`, err)
+    if (!this.deadLetterReasons.has(reason) && this.deadLetterReasons.size < 64) {
+      this.deadLetterReasons.add(reason)
+      const what = failedOps
+        ? `${failedOps.length} record(s) in ${this.name} event ${seq} could not be ` +
+          `decoded; the rest of the event was stored`
+        : `${this.name} event ${seq} could not be processed and was skipped`
+      const kept =
+        result === 'kept'
+          ? 'the event is kept in the dead-letter file'
+          : result === 'truncated'
+            ? 'the event is kept WITHOUT its blocks: the dead-letter budget is used up'
+            : 'the event is NOT kept: the dead-letter file is unavailable'
+      logError(
+        `${what}; ${kept}. Later events failing the same way are only counted. ${reason}`,
+      )
+    }
   }
 
   /**
@@ -413,6 +481,7 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
     }
     if (this.running) await this.running.catch(() => {})
     await this.writer.close()
+    if (this.deadLetters) await this.deadLetters.close()
     // The shutdown itself is the start of the next gap; the run that comes back
     // closes it from its own watermark, so nothing is opened here.
     if (this.degradedGap) {
@@ -450,6 +519,8 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       mode: this.ladder?.name ?? 'normal',
       spilledRows: this.writer.spilledRows,
       dbUnavailable: this.writer.dbUnavailable,
+      deadLettered: this.deadLettered,
+      deadLetterLost: this.deadLetterLost,
       openGaps: this.gaps.open.map((gap) => ({
         reason: gap.reason,
         startedAt: new Date(gap.startedAt).toISOString(),
@@ -520,33 +591,62 @@ export const getOpsByType = async (
 ): Promise<OperationsByType> => {
   const wantLikes = want.likes ?? true
   const wantReposts = want.reposts ?? true
-  const car = await readCar(evt.blocks)
   const opsByType: OperationsByType = {
     posts: { creates: [], updates: [], deletes: [] },
     reposts: { creates: [], updates: [], deletes: [] },
     likes: { creates: [], updates: [], deletes: [] },
+    undecodable: [],
+  }
+
+  // The CAR is read when the first record is needed, not up front. A commit
+  // that only deletes, or only touches collections the project does not store,
+  // needs no record bytes, and a broken CAR must not cost it its deletions.
+  // Keeping the promise means a CAR that fails is not parsed again for every
+  // op: each one gets the same rejection.
+  let car: ReturnType<typeof readCar> | null = null
+  const blockFor = async (cid: NonNullable<Commit['ops'][number]['cid']>) => {
+    car ??= readCar(evt.blocks)
+    return (await car).blocks.get(cid)
   }
 
   for (const op of evt.ops) {
     const uri = `at://${evt.repo}/${op.path}`
     const [collection] = op.path.split('/')
 
+    // Before anything is decoded (from the 3 Nov repair): a record the project
+    // does not store cannot cost it anything. The September loop was one
+    // undecodable `dev.knotless.ref` record.
+    if (!isCollected(collection)) continue
     if (collection === ids.AppBskyFeedLike && !wantLikes) continue
     if (collection === ids.AppBskyFeedRepost && !wantReposts) continue
 
     if (op.action === 'create' || op.action === 'update') {
+      // Likes and reposts carry nothing editable -- only a subject and a
+      // timestamp -- and an update op on one is vanishingly rare. Recording it
+      // would add a second engagement row for the same uri and inflate every
+      // count derived from the table, so it is skipped, and not even decoded.
+      if (op.action === 'update' && collection !== ids.AppBskyFeedPost) continue
       if (!op.cid) {
-        if (isCollected(collection)) recordDrop(`${collection}: op without cid`)
+        recordDrop(`${collection}: op without cid`)
         continue
       }
-      const recordBytes = car.blocks.get(op.cid)
-      if (!recordBytes) {
-        if (isCollected(collection)) {
+      let record: ReturnType<typeof cborToLexRecord>
+      try {
+        const recordBytes = await blockFor(op.cid)
+        if (!recordBytes) {
           recordDrop(`${collection}: record block missing from the commit`)
+          continue
         }
+        record = cborToLexRecord(recordBytes)
+      } catch (err) {
+        // R1.1: one record that cannot be decoded costs only itself. Its
+        // siblings in the commit are still stored, and the caller keeps the
+        // whole event in the dead-letter file for a fixed parser.
+        const error = err instanceof Error ? err.message : String(err)
+        opsByType.undecodable.push({ path: op.path, error })
+        recordDrop(dropReason(`${collection}: undecodable record`, err))
         continue
       }
-      const record = cborToLexRecord(recordBytes)
       const write = { uri, cid: op.cid.toString(), author: evt.repo }
       if (collection === ids.AppBskyFeedPost && isPost(record)) {
         // An edit replaces the post's content: the previous text, embeds and
@@ -559,12 +659,6 @@ export const getOpsByType = async (
             ? opsByType.posts.updates
             : opsByType.posts.creates
         bucket.push({ record, ...write })
-      } else if (op.action === 'update') {
-        // Likes and reposts carry nothing editable -- only a subject and a
-        // timestamp -- and an update op on one is vanishingly rare. Recording it
-        // would add a second engagement row for the same uri and inflate every
-        // count derived from the table, so it is skipped rather than stored.
-        continue
       } else if (collection === ids.AppBskyFeedRepost && isRepost(record)) {
         opsByType.reposts.creates.push({ record, ...write })
       } else if (collection === ids.AppBskyFeedLike && isLike(record)) {
@@ -596,6 +690,8 @@ type OperationsByType = {
   posts: Operations<PostRecord>
   reposts: Operations<RepostRecord>
   likes: Operations<LikeRecord>
+  /** wanted records that could not be read out of the commit */
+  undecodable: { path: string; error: string }[]
 }
 
 type Operations<T = Record<string, unknown>> = {

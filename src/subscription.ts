@@ -323,6 +323,15 @@ export class FirehoseSubscription extends StreamSubscriptionBase<
       likes: this.ladder?.collectLikes ?? true,
       reposts: this.ladder?.collectReposts ?? true,
     })
+    if (ops.undecodable.length > 0) {
+      // the rest of the commit is still stored below; the copy is for the
+      // records that are not
+      await this.deadLetter(
+        evt,
+        new Error(`undecodable record: ${ops.undecodable[0].error}`),
+        ops.undecodable,
+      )
+    }
 
     const postDeletions = ops.posts.deletes.map((del) => ({
       uri: del.uri,

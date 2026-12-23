@@ -108,6 +108,8 @@ export const startStatsLogger = (
           `reconnects ${stats.reconnects} | flush errors ${stats.flushErrors}` +
           (stats.mode === 'normal' ? '' : ` | MODE ${stats.mode}`) +
           (stats.spilledRows > 0 ? ` | spilled ${stats.spilledRows}` : '') +
+          (stats.deadLettered > 0 ? ` | dead-lettered ${stats.deadLettered}` : '') +
+          (stats.deadLetterLost > 0 ? ` | DEAD-LETTER LOST ${stats.deadLetterLost}` : '') +
           (stats.dbUnavailable ? ' | DB UNAVAILABLE' : '') +
           (stats.connected ? '' : ' | DISCONNECTED'),
       )
