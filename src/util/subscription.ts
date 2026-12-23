@@ -38,6 +38,8 @@ export type StreamStats = {
   deadLettered: number
   /** the same, but kept without their blocks (budget used up) or not kept at all */
   deadLetterLost: number
+  /** connections dropped by the stall watchdog (R1.2); part of `reconnects` */
+  stalls: number
   openGaps: { reason: string; startedAt: string; detail: string | null }[]
 }
 
@@ -58,14 +60,29 @@ export type StreamOptions<B> = {
  * and graceful shutdown.
  */
 export abstract class StreamSubscriptionBase<Evt, Buf> {
-  public sub: Subscription<Evt>
   protected writer: BatchWriter<Buf>
   public readonly name: string
+  public readonly method: string
   public readonly ladder: FallbackLadder | null
 
+  /** aborted once, by stop(); every connection's own signal follows it */
   private ac = new AbortController()
   private stopped = false
   private running: Promise<void> | null = null
+
+  // R1.2 -- the stall watchdog. See checkStall().
+  /** the connection being read, so the watchdog can drop it */
+  private conn: AbortController | null = null
+  /**
+   * When the loop began waiting for the next frame. Null while an event is
+   * being handled and between connections, so time spent on backpressure or on
+   * a database that is down never counts as silence.
+   */
+  private waitingSince: number | null = null
+  private framesOnConnection = 0
+  private stalls = 0
+  private stallTimeoutMs = 60_000
+  private stallTimer: NodeJS.Timeout | null = null
 
   private connected = false
   private eventsSeen = 0
@@ -97,6 +114,7 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
     opts: StreamOptions<Buf>,
   ) {
     this.name = opts.name
+    this.method = opts.method
     this.dataDir = opts.dataDir ?? null
     this.gaps = new GapRecorder(db, service)
     this.ladder = opts.ladder
@@ -109,10 +127,19 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       ...opts.writer,
       shouldSpill: () => this.ladder?.spilling ?? false,
     })
-    this.sub = new Subscription({
-      service: service,
-      method: opts.method,
-      signal: this.ac.signal,
+  }
+
+  /**
+   * The frames of one connection. A fresh `Subscription` every time, bound to
+   * that connection's own signal, so the stall watchdog can end exactly this
+   * connection -- a pending handshake included -- without stopping the stream.
+   * Overridden by the checks to stand in for the relay.
+   */
+  protected openStream(signal: AbortSignal): AsyncIterable<Evt> {
+    return new Subscription<Evt>({
+      service: this.service,
+      method: this.method,
+      signal,
       // called again on every (re)connect, so the stream always resumes from
       // the last durably committed cursor
       getParams: () => this.getCursor(),
@@ -124,14 +151,17 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
         logError(`${this.name} subscription reconnecting (attempt ${n})`, err)
       },
       validate: (value: unknown) => {
+        // A frame that fails validation is still a frame: the connection is
+        // alive, and the watchdog must not drop it for being silent.
+        this.frameArrived()
         try {
-          return lexicons.assertValidXrpcMessage<Evt>(opts.method, value)
+          return lexicons.assertValidXrpcMessage<Evt>(this.method, value)
         } catch (err) {
           // Some PDSes emit a `since` outside the base32-sortable alphabet a
           // TID is built from. `since` is nullable in the lexicon and read
           // nowhere in the collector, so failing the frame over it discards
           // every record in the commit because of a field nothing consumes.
-          const recovered = retryWithoutSince<Evt>(opts.method, value)
+          const recovered = retryWithoutSince<Evt>(this.method, value)
           if (recovered !== undefined) {
             if (recordRecovery(`${this.name} frame: Message/since is not a valid TID`)) {
               log(`${this.name} admitting frames whose since is not a valid TID`)
@@ -215,8 +245,62 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       this.trackDbAvailability()
     }, interval)
     this.ladderTimer.unref()
+
+    this.stallTimeoutMs = envInt('COLLECTOR_STALL_TIMEOUT_MS', 60_000)
+    this.stallTimer = setInterval(
+      () => this.checkStall(),
+      Math.max(10, Math.min(5_000, Math.floor(this.stallTimeoutMs / 4))),
+    )
+    this.stallTimer.unref()
+
     this.running = this.loop(subscriptionReconnectDelay)
     return this.running
+  }
+
+  /**
+   * R1.2 -- drop a connection that has gone silent, and let loop() open a new
+   * one from the committed cursor.
+   *
+   * The repo stream froze twice in run 2 (29 Sep for 15.5 days, 11 Nov for
+   * 65 h) while the process, the label stream and /health stayed up. The
+   * websocket client's own heartbeat only starts once the handshake completes,
+   * so a handshake that never finishes waits forever; and a connection that is
+   * open but delivers nothing is just as stuck. Both look the same from here:
+   * no frame for `COLLECTOR_STALL_TIMEOUT_MS`. In normal operation neither
+   * stream comes near that: over 34,000 logged minutes of run 2, the label
+   * stream, the sparser of the two, never went more than 25 s without an event.
+   *
+   * Only silence while the loop is actually waiting for a frame counts. While
+   * an event is being handled -- the writer applying backpressure, or a
+   * database that is down -- the stream is not reading, so it cannot hear
+   * anything, and the clock is stopped. That is the mistake of the 17 Nov
+   * watchdog, which exited the process because the cursor stopped moving while
+   * the database was down and the collector was saving every row to disk
+   * (L1c). This one never looks at the cursor, and never ends the process.
+   */
+  private checkStall(now = Date.now()): void {
+    const since = this.waitingSince
+    const conn = this.conn
+    if (since === null || !conn || conn.signal.aborted) return
+    const silentMs = now - since
+    if (silentMs < this.stallTimeoutMs) return
+    this.stalls++
+    // "connection" is one Subscription, which may have redialled internally
+    const what =
+      this.framesOnConnection === 0
+        ? 'and none since connecting (a handshake that never completed, or a relay that sent nothing)'
+        : `after ${this.framesOnConnection} earlier frame(s) on this connection`
+    logError(
+      `${this.name} subscription: no frame for ${(silentMs / 1000).toFixed(1)}s ` +
+        `${what}; dropping the connection and reconnecting`,
+    )
+    conn.abort(new StreamStalled(silentMs))
+  }
+
+  /** called for every frame, including those that fail validation */
+  private frameArrived(): void {
+    this.framesOnConnection++
+    if (this.waitingSince !== null) this.waitingSince = Date.now()
   }
 
   /**
@@ -267,8 +351,26 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
 
     while (!this.stopped) {
       let connectedAt: number | null = null
+      // One controller per connection, following stop(): the watchdog aborts
+      // this one, stop() aborts all of them.
+      const conn = new AbortController()
+      this.ac.signal.addEventListener('abort', () => conn.abort(this.ac.signal.reason), {
+        once: true,
+        signal: conn.signal,
+      })
+      this.conn = conn
+      this.framesOnConnection = 0
+      const events = this.openStream(conn.signal)[Symbol.asyncIterator]()
       try {
-        for await (const evt of this.sub) {
+        for (;;) {
+          this.waitingSince = Date.now()
+          // Raced against the abort rather than trusted to end on it: a
+          // connection that hung is exactly the one whose teardown may hang too,
+          // and the loop must not wait on it.
+          const next = await untilAborted(events.next(), conn.signal)
+          this.waitingSince = null
+          if (next.done) break
+          const evt = next.value
           if (connectedAt === null) {
             connectedAt = Date.now()
             this.newestEventTime = null
@@ -286,8 +388,18 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       } catch (err) {
         if (!this.stopped) {
           this.reconnects++
-          logError(`${this.name} subscription errored`, err)
+          // checkStall() has already said why
+          if (!(err instanceof StreamStalled)) {
+            logError(`${this.name} subscription errored`, err)
+          }
         }
+      } finally {
+        this.waitingSince = null
+        this.conn = null
+        // Ends the socket whatever state it is in. return() is not awaited, for
+        // the same reason as above; it only lets the iterator clean up.
+        conn.abort()
+        events.return?.(undefined)?.catch(() => {})
       }
       this.connected = false
       if (this.stopped) break
@@ -479,6 +591,10 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       clearInterval(this.ladderTimer)
       this.ladderTimer = null
     }
+    if (this.stallTimer) {
+      clearInterval(this.stallTimer)
+      this.stallTimer = null
+    }
     if (this.running) await this.running.catch(() => {})
     await this.writer.close()
     if (this.deadLetters) await this.deadLetters.close()
@@ -521,6 +637,7 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
       dbUnavailable: this.writer.dbUnavailable,
       deadLettered: this.deadLettered,
       deadLetterLost: this.deadLetterLost,
+      stalls: this.stalls,
       openGaps: this.gaps.open.map((gap) => ({
         reason: gap.reason,
         startedAt: new Date(gap.startedAt).toISOString(),
@@ -563,6 +680,41 @@ export abstract class StreamSubscriptionBase<Evt, Buf> {
 const MAX_CLOCK_AHEAD_MS = 5 * 60 * 1000
 
 const noop = () => {}
+
+/** the reason a connection was aborted by the stall watchdog */
+class StreamStalled extends Error {
+  constructor(silentMs: number) {
+    super(`no frame for ${(silentMs / 1000).toFixed(1)}s`)
+    this.name = 'StreamStalled'
+  }
+}
+
+/**
+ * `promise`, or a rejection with the signal's reason as soon as it aborts,
+ * whichever comes first. A fresh promise each time, and the listener removed
+ * once `promise` settles: racing against one long-lived "aborted" promise would
+ * leave a reaction behind for every frame of the connection.
+ */
+const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
 
 const seqOf = (evt: unknown): number | null => {
   if (evt && typeof evt === 'object' && 'seq' in evt) {

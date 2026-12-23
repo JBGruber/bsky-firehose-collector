@@ -19,6 +19,9 @@ services:
       # COLLECTOR_RECONNECT_MAX_DELAY_MS
       COLLECTOR_SUBSCRIPTION_RECONNECT_DELAY: 3000
       COLLECTOR_RECONNECT_MAX_DELAY_MS: 300000
+      # a connection that delivers no frame for this long, handshake included,
+      # is dropped and replaced from the committed cursor
+      COLLECTOR_STALL_TIMEOUT_MS: 60000
       # health endpoint + the lag ceiling above which it reports unhealthy
       COLLECTOR_PORT: 3000
       COLLECTOR_MAX_LAG_MS: 600000

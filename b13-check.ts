@@ -17,12 +17,14 @@ const spec: BatchSpec<Buf> = {
 class AlwaysFailing extends StreamSubscriptionBase<unknown, Buf> {
   constructor(db: any, service: string) {
     super(db, service, { name: 'test', method: 'com.atproto.sync.subscribeRepos', spec })
-    // an iterable that throws on the first pull
-    this.sub = {
+  }
+  // an iterable that throws on the first pull
+  protected openStream(): AsyncIterable<unknown> {
+    return {
       [Symbol.asyncIterator]: () => ({
         next: async () => { throw new Error('endpoint is down') },
       }),
-    } as any
+    }
   }
   protected async prepare(): Promise<Filler<Buf> | null> { return null }
   protected eventTime(): number | null { return null }

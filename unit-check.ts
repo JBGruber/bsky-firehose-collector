@@ -3,6 +3,7 @@ import { rm, mkdtemp } from 'fs/promises'
 import { readdirSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createServer, AddressInfo, Socket } from 'net'
 import { wait } from './src/util/common.js'
 import { FallbackLadder } from './src/util/ladder.js'
 import {
@@ -28,6 +29,9 @@ import { jsonToLex } from '@atproto/lexicon'
 // needed here, to build commits the way a PDS would
 import { cidForCbor } from '@atproto/lex-data'
 import { encode } from '@atproto/lex-cbor'
+import { MessageFrame } from '@atproto/xrpc-server'
+// the server side of the R1.2 checks; installed with @atproto/ws-client
+import { WebSocketServer } from 'ws'
 
 let failures = 0
 const check = (name: string, fn: () => void | Promise<void>) =>
@@ -642,6 +646,172 @@ const run = async () => {
     assert.equal(json.text, 'ab')
     assert.equal(json.xy, 'cd lone \ufffd surrogate')
   })
+
+  console.log('R1.2 -- a silent connection is replaced inside the process')
+  process.env.COLLECTOR_STALL_TIMEOUT_MS = '300'
+  const until = async (cond: () => boolean, ms: number) => {
+    const t = Date.now()
+    while (!cond() && Date.now() - t < ms) await wait(10)
+    return Date.now() - t
+  }
+  // No database: gaps stay in memory and the cursor is always "none yet".
+  class LivenessStream extends StreamSubscriptionBase<any, { rows: number[] }> {
+    opened = 0
+    constructor(
+      service: string,
+      private source?: (signal: AbortSignal) => AsyncIterable<any>,
+    ) {
+      super(fakeDb, service, {
+        name: 'liveness',
+        method: ids.ComAtprotoSyncSubscribeRepos,
+        spec: {
+          empty: () => ({ rows: [] }),
+          size: (b) => b.rows.length,
+          write: async () => {},
+          tables: (b) => ({ t: b.rows }),
+        },
+      })
+      ;(this as any).gaps = {
+        open: [],
+        openGap: () => ({}),
+        closeGap: () => {},
+        reclassify: () => {},
+        closeOrphans: async () => {},
+        shutdown: async () => {},
+      }
+    }
+    async getCursor() {
+      return {}
+    }
+    protected openStream(signal: AbortSignal) {
+      this.opened++
+      return this.source ? this.source(signal) : super.openStream(signal)
+    }
+    protected eventTime() {
+      return null
+    }
+    protected async prepare(): Promise<null> {
+      return null
+    }
+  }
+  const stopQuickly = async (s: LivenessStream) => {
+    const t = Date.now()
+    await s.stop()
+    assert.ok(Date.now() - t < 500, `stop() took ${Date.now() - t}ms`)
+  }
+
+  await check('a handshake that never completes is torn down and retried (T3)', async () => {
+    // accepts TCP and never answers the upgrade: what the 17 Nov repair
+    // reproduced on loopback
+    let conns = 0
+    let closed = 0
+    const sockets = new Set<Socket>()
+    const server = createServer((sock) => {
+      conns++
+      sockets.add(sock)
+      sock.on('close', () => closed++)
+      // read (and ignore) the upgrade request, or the client's FIN goes unseen
+      sock.resume()
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const port = (server.address() as AddressInfo).port
+    const s = new LivenessStream(`ws://127.0.0.1:${port}`)
+    s.run(20).catch(() => {})
+    try {
+      const took = await until(() => conns >= 2, 3_000)
+      assert.ok(conns >= 2, `${conns} connection(s) after ${took}ms`)
+      assert.ok(took < 1_500, `second connection after ${took}ms`)
+      assert.ok(s.stats().stalls >= 1)
+      await until(() => closed >= 1, 1_000)
+      assert.ok(closed >= 1, 'the hung socket was closed from our side')
+      await stopQuickly(s)
+    } finally {
+      await s.stop()
+      for (const sock of sockets) sock.destroy()
+      server.close()
+    }
+  })
+  await check('an open connection that sends nothing is replaced', async () => {
+    // the server answers pings, so the client's own heartbeat never fires
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+    await new Promise<void>((r) => wss.on('listening', () => r()))
+    let conns = 0
+    wss.on('connection', () => conns++)
+    const s = new LivenessStream(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`)
+    s.run(20).catch(() => {})
+    try {
+      const took = await until(() => conns >= 2, 3_000)
+      assert.ok(conns >= 2, `${conns} connection(s) after ${took}ms`)
+      assert.ok(s.stats().stalls >= 1)
+      await stopQuickly(s)
+    } finally {
+      await s.stop()
+      for (const c of wss.clients) c.terminate()
+      wss.close()
+    }
+  })
+  await check('frames that fail validation still count as signs of life', async () => {
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+    await new Promise<void>((r) => wss.on('listening', () => r()))
+    let conns = 0
+    // A commit with every required field but seq missing. (An unknown type
+    // would not do: the message union is open, so it validates.)
+    const bogus = new MessageFrame({ seq: 1 }, { type: '#commit' }).toBytes()
+    const timers: NodeJS.Timeout[] = []
+    wss.on('connection', (ws) => {
+      conns++
+      timers.push(setInterval(() => ws.send(bogus), 50))
+    })
+    const s = new LivenessStream(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`)
+    s.run(20).catch(() => {})
+    try {
+      await wait(1_000)
+      assert.equal(s.stats().eventsSeen, 0, 'nothing was valid')
+      assert.equal(s.stats().stalls, 0)
+      assert.equal(conns, 1)
+    } finally {
+      await s.stop()
+      timers.forEach(clearInterval)
+      for (const c of wss.clients) c.terminate()
+      wss.close()
+    }
+  })
+  await check('time spent handling an event is not silence (backpressure, database down)', async () => {
+    const s = new LivenessStream('wss://backpressure', () => ({
+      [Symbol.asyncIterator]: () => {
+        let seq = 0
+        return {
+          next: async () => {
+            await wait(5)
+            return { value: { seq: ++seq, time: ts }, done: false }
+          },
+        }
+      },
+    }))
+    // the writer holding the stream for twice the timeout, as it does while it
+    // waits for a flush
+    let calls = 0
+    ;(s as any).writer.add = async () => {
+      if (calls++ === 0) await wait(600)
+    }
+    s.run(20).catch(() => {})
+    await wait(1_000)
+    assert.ok(calls > 1, 'the stream went on reading afterwards')
+    assert.equal(s.stats().stalls, 0)
+    assert.equal(s.opened, 1)
+    await stopQuickly(s)
+  })
+  await check('a connection that ignores the abort is abandoned, not waited on', async () => {
+    const s = new LivenessStream('wss://wedged', () => ({
+      [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }),
+    }))
+    s.run(20).catch(() => {})
+    const took = await until(() => s.opened >= 2, 2_000)
+    assert.ok(s.opened >= 2, `opened ${s.opened} time(s) in ${took}ms`)
+    assert.ok(s.stats().stalls >= 1)
+    await stopQuickly(s)
+  })
+  delete process.env.COLLECTOR_STALL_TIMEOUT_MS
 
   console.log(failures === 0 ? '\nall checks passed' : `\n${failures} check(s) failed`)
   process.exit(failures === 0 ? 0 : 1)

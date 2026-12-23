@@ -106,6 +106,7 @@ export const startStatsLogger = (
           `${perSec(stats.rowsWritten - prev.rows)} rows/s | ` +
           `buffer ${stats.bufferDepth} | cursor ${stats.committedSeq ?? 'none'} | ` +
           `reconnects ${stats.reconnects} | flush errors ${stats.flushErrors}` +
+          (stats.stalls > 0 ? ` | stalls ${stats.stalls}` : '') +
           (stats.mode === 'normal' ? '' : ` | MODE ${stats.mode}`) +
           (stats.spilledRows > 0 ? ` | spilled ${stats.spilledRows}` : '') +
           (stats.deadLettered > 0 ? ` | dead-lettered ${stats.deadLettered}` : '') +

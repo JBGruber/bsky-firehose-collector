@@ -19,27 +19,23 @@ const frames = [
   // the first real event after the reset: at the live head, three days past the watermark
   { $type: 'com.atproto.sync.subscribeRepos#sync', seq: 99999, time: new Date().toISOString(), did: 'did:plc:head', blocks: new Uint8Array(), rev: 'x' },
 ]
-// the real Subscription ends its iterator on the abort signal; this stand-in
-// needs its own, or stop() would wait on a promise that never settles
-const done = new AbortController()
-;(stream as any).sub = {
+// After the frames, the stand-in never answers again. stop() must not wait on
+// it: the loop races every pull against the connection's abort signal.
+;(stream as any).openStream = () => ({
   [Symbol.asyncIterator]: () => {
     let i = 0
     return {
       next: async () => {
         if (i < frames.length) return { value: frames[i++], done: false }
-        if (done.signal.aborted) return { value: undefined, done: true }
-        await new Promise<void>((r) => done.signal.addEventListener('abort', () => r(), { once: true }))
-        return { value: undefined, done: true }
+        return new Promise(() => {})
       },
     }
   },
-}
+})
 
 await stream.init()
 stream.run(3000).catch(() => {})
 await new Promise((r) => setTimeout(r, 1500))
-done.abort()
 await stream.stop()
 
 const { rows } = await sql<any>`
