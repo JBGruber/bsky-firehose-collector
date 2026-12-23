@@ -75,7 +75,8 @@ export const formatDrops = (): string => {
 
 /**
  * Records that failed the lexicon gate on a field the collector does not store,
- * and were admitted anyway rather than dropped.
+ * and were admitted anyway rather than dropped; or that carried a value no
+ * column can hold, and were stored with that one field as null.
  *
  * Kept separate from the drop counter because the two answer different
  * questions: drops say what is missing from the corpus, recoveries say what is

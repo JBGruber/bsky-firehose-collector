@@ -12,7 +12,8 @@ import { ids } from './lexicon/lexicons.js'
 import { Database } from './db/index.js'
 import { AccountEvent, Deletion, Engagement, Media, Post } from './db/schema.js'
 import { BatchSpec } from './util/batchWriter.js'
-import { chunk, eventIndexedAt, recordTimestamp } from './util/common.js'
+import { chunk, eventIndexedAt, log, recordTimestamp } from './util/common.js'
+import { recordRecovery } from './util/drops.js'
 import { LadderOptions } from './util/ladder.js'
 import { getOpsByType, StreamSubscriptionBase } from './util/subscription.js'
 
@@ -160,9 +161,36 @@ const blobFields = (blob: any) => ({
   size: typeof blob?.size === 'number' && blob.size >= 0 ? blob.size : null,
 })
 
+/**
+ * R1.4a: a value the lexicon accepts can still be one Postgres refuses. The
+ * lexicon bounds an aspect ratio below (minimum 1) but not above, and on 2 Dec
+ * a height of 4,292,542,531 failed its batch three times and sent all 245 rows
+ * to the spill file, counted as a database outage (L3). A value that does not
+ * fit `integer` is stored as null and counted as a recovery: it costs one
+ * field, not the batch.
+ */
+const INT4_MIN = -2_147_483_648
+const INT4_MAX = 2_147_483_647
+
+const int4OrNull = (value: unknown, field: string): number | null => {
+  if (value === undefined || value === null) return null
+  if (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= INT4_MIN &&
+    value <= INT4_MAX
+  ) {
+    return value
+  }
+  if (recordRecovery(`${ids.AppBskyFeedPost}: ${field} does not fit an integer column`)) {
+    log(`storing ${field} as null where it does not fit an integer column`)
+  }
+  return null
+}
+
 const aspectFields = (aspect: any) => ({
-  aspectW: typeof aspect?.width === 'number' ? aspect.width : null,
-  aspectH: typeof aspect?.height === 'number' ? aspect.height : null,
+  aspectW: int4OrNull(aspect?.width, 'aspectRatio/width'),
+  aspectH: int4OrNull(aspect?.height, 'aspectRatio/height'),
 })
 
 // preserved as null when the record carried no alt at all, '' when it carried

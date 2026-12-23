@@ -650,6 +650,64 @@ const run = async () => {
     assert.equal(json.xy, 'cd lone \ufffd surrogate')
   })
 
+  console.log('R1.4a -- a value that does not fit its column costs that field, not the batch')
+  const mediaRows = async (embed: unknown) => {
+    const s = new FirehoseSubscription(fakeDb, 'wss://clamp', { dataDir: null }) as any
+    const buf = { posts: [], media: [], postDeletions: [], engagements: [], engagementDeletions: [], accountEvents: [] } as any
+    const fill = await s.prepare(
+      await commit([{ collection: ids.AppBskyFeedPost, record: { ...goodPost, embed } }]),
+    )
+    fill?.(buf)
+    return { posts: buf.posts, media: buf.media }
+  }
+  const imageBlob = { $type: 'blob', ref: fixtureCid, mimeType: 'image/jpeg', size: 1234 }
+  await check('the 2 Dec aspect height is stored as null, the post and the width are kept', async () => {
+    const before = recoveryStats().total
+    const { posts, media } = await mediaRows({
+      $type: 'app.bsky.embed.images',
+      images: [
+        { alt: 'a', image: imageBlob, aspectRatio: { width: 1080, height: 4_292_542_531 } },
+        { alt: 'b', image: imageBlob, aspectRatio: { width: 4, height: 3 } },
+      ],
+    })
+    assert.equal(posts.length, 1, 'the record passed the lexicon')
+    assert.equal(media.length, 2)
+    assert.equal(media[0].aspectW, 1080)
+    assert.equal(media[0].aspectH, null)
+    assert.equal(media[1].aspectW, 4)
+    assert.equal(media[1].aspectH, 3)
+    assert.equal(recoveryStats().total - before, 1)
+    assert.equal(
+      recoveryStats().byReason[`${ids.AppBskyFeedPost}: aspectRatio/height does not fit an integer column`] > 0,
+      true,
+    )
+    // the full record keeps the original value: jsonb holds it fine
+    assert.equal(JSON.parse(posts[0].record).embed.images[0].aspectRatio.height, 4_292_542_531)
+  })
+  await check('the int4 boundary: 2^31 - 1 is kept, 2^31 is not (video)', async () => {
+    const before = recoveryStats().total
+    const { media } = await mediaRows({
+      $type: 'app.bsky.embed.video',
+      video: { $type: 'blob', ref: fixtureCid, mimeType: 'video/mp4', size: 1234 },
+      aspectRatio: { width: 2_147_483_647, height: 2_147_483_648 },
+    })
+    assert.equal(media.length, 1)
+    assert.equal(media[0].aspectW, 2_147_483_647)
+    assert.equal(media[0].aspectH, null)
+    assert.equal(recoveryStats().total - before, 1)
+  })
+  await check('no aspect ratio is null, and not a recovery', async () => {
+    const before = recoveryStats().total
+    const { media } = await mediaRows({
+      $type: 'app.bsky.embed.images',
+      images: [{ alt: '', image: imageBlob }],
+    })
+    assert.equal(media.length, 1)
+    assert.equal(media[0].aspectW, null)
+    assert.equal(media[0].aspectH, null)
+    assert.equal(recoveryStats().total - before, 0)
+  })
+
   console.log('R1.2 -- a silent connection is replaced inside the process')
   process.env.COLLECTOR_STALL_TIMEOUT_MS = '300'
   const until = async (cond: () => boolean, ms: number) => {
