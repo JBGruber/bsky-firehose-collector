@@ -8,6 +8,7 @@ import { FirehoseSubscription } from './subscription.js'
 import { LabelSubscription } from './labelSubscription.js'
 import { startHealthServer, startStatsLogger } from './util/health.js'
 import { initPartitions, startPartitionMaintainer } from './util/partitions.js'
+import { ensureAnalysisRole } from './util/analysisRole.js'
 import { pendingSpillFiles } from './util/spill.js'
 import { retryUntilDone, startupState } from './util/startup.js'
 import { describeError, envInt, log, logError } from './util/common.js'
@@ -119,6 +120,21 @@ const run = async () => {
   const retry = { state: startup, signal: stopping.signal }
   await retryUntilDone('database migrations', () => migrateToLatest(connectionString), retry)
   if (stopping.signal.aborted) return
+
+  // R0.4: the read-only `analysis` login (scripts/README.md), brought in line
+  // with .env at every start. Logged rather than fatal, like the partitions
+  // below: a login for analysis is not worth stopping the collection for.
+  const analysisPassword = process.env.COLLECTOR_ANALYSIS_PASSWORD || ''
+  if (analysisPassword) {
+    try {
+      await ensureAnalysisRole(db, analysisPassword)
+      log('analysis login set up')
+    } catch (err) {
+      logError('could not set up the analysis login', err)
+    }
+  } else {
+    log('COLLECTOR_ANALYSIS_PASSWORD is not set: the analysis login is left as it is')
+  }
 
   // Monthly partitions have to exist before anything is written to them.
   // Logged rather than fatal: the default partition catches rows in the

@@ -101,6 +101,8 @@ const start = async (dbProxyPort: number, healthPort: number, dataDir: string, l
     // R13_SPILL_FLOOR_GB above the free space to run the outage at the floor.
     COLLECTOR_SPILL_FLOOR_GB: process.env.R13_SPILL_FLOOR_GB ?? '0',
     COLLECTOR_STATS_INTERVAL_MS: '5000',
+    // R0.4: so that startup sets up the analysis login, as on the server
+    COLLECTOR_ANALYSIS_PASSWORD: 'r13-check',
     // lag must not move anything to disk here: this is about the database
     COLLECTOR_SHED_LIKES_LAG_MS: '864000000',
     COLLECTOR_SHED_REPOSTS_LAG_MS: '864000000',

@@ -4,14 +4,14 @@ if (exists("con")) {
 }
 readRenviron(".env")
 
-# the dbname, password etc are set in docker-compose.yml
+# the analysis login: read-only, with limits (see scripts/README.md)
 con <- DBI::dbConnect(
   RPostgres::Postgres(),
   dbname = "collector-db",
   host = "localhost", #Sys.getenv("db_host"),
   port = 5432,
-  user = "collector",
-  password = Sys.getenv("db_pw")
+  user = "analysis",
+  password = Sys.getenv("analysis_pw")
 )
 
 # pull data from 2025-08-01 until 2025-10-01.

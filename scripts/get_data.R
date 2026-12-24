@@ -4,14 +4,14 @@ if (exists("con")) {
 }
 readRenviron(".env")
 
-# the dbname, password etc are set in docker-compose.yml
+# the analysis login: read-only, with limits (see scripts/README.md)
 con <- DBI::dbConnect(
   RPostgres::Postgres(),
   dbname = "collector-db",
   host = Sys.getenv("db_host", unset = "localhost"),
   port = 5432,
-  user = "collector",
-  password = Sys.getenv("db_pw", unset = "collector")
+  user = "analysis",
+  password = Sys.getenv("analysis_pw")
 )
 
 # see which tables exist

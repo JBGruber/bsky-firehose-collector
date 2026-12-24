@@ -8,6 +8,7 @@ docker compose up -d
 ```
 
 [get_data](scripts/get_data.R) contains a minimal example of how to query the data from `R`.
+Read [scripts/README.md](scripts/README.md) first: it says what can run on the live database, and where to run the rest.
 
 ## Build and upload
 

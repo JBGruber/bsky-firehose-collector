@@ -56,6 +56,11 @@ services:
       COLLECTOR_DB_USER: collector
       COLLECTOR_DB_PASSWORD: ${db_pw:-collector}
       COLLECTOR_DB_DATABASE: collector-db
+      # R0.4: the read-only `analysis` login, for queries on the live
+      # database (scripts/README.md). The collector sets it up at every start,
+      # so a new password in .env takes effect with the next
+      # `docker compose up -d`. Not set: the login is left as it is.
+      COLLECTOR_ANALYSIS_PASSWORD: ${analysis_pw:-}
       # R1.3: a database that cannot be reached at startup is waited for inside
       # the process, retrying with backoff up to this delay, while /health
       # reports "waiting for database". The collector exits only on SIGTERM.
