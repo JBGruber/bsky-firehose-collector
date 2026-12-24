@@ -1,3 +1,12 @@
+# R0.3: ten files of 10 MB per container. With max-size alone, json-file keeps
+# a single file, and on 11 Dec 2026 the database's PANIC loop overwrote
+# everything before the last few hours of the outage.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "10"
+
 services:
   collector:
     image: jbgruber/bsky-firehose-collector:20260910
@@ -7,9 +16,7 @@ services:
     container_name: collector
     hostname: collector
     restart: unless-stopped
-    logging:
-      options:
-        max-size: 10m
+    logging: *logging
     volumes:
       # Part D -- the disk fallback. Batches the database cannot take are
       # written here as NDJSON instead of to Postgres; reconcile them with
@@ -101,9 +108,7 @@ services:
     hostname: collector-monitor
     restart: unless-stopped
     command: ["node", "dist/monitor.js"]
-    logging:
-      options:
-        max-size: 10m
+    logging: *logging
     volumes:
       # read-only, for statfs: every volume is on the same disk
       - data:/app/data:ro
@@ -142,9 +147,7 @@ services:
     restart: unless-stopped
     ports:
       - "5432:5432"
-    logging:
-      options:
-        max-size: 10m
+    logging: *logging
     volumes:
       - db:/var/lib/postgresql/data
     environment:
