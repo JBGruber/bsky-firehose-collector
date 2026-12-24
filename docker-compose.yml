@@ -9,7 +9,7 @@ x-logging: &logging
 
 services:
   collector:
-    image: jbgruber/bsky-firehose-collector:20260910
+    image: jbgruber/bsky-firehose-collector:20261224
     build:
       context: .
       dockerfile: Dockerfile
@@ -103,7 +103,7 @@ services:
   #                     email as well as ntfy, so a broken ntfy cannot silence
   #                     both
   monitor:
-    image: jbgruber/bsky-firehose-collector:20260910
+    image: jbgruber/bsky-firehose-collector:20261224
     # built here too, so `up` never pulls an image of that name from a
     # registry -- one that predates the monitor
     build:
