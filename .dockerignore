@@ -17,3 +17,14 @@ dist/
 dump-collector.sh
 /*-check.ts
 testenv.sh
+
+# Untracked material in a working copy, never part of the image: the server
+# logs, the colleague's repairs, notes, and local data. The 24 Dec image
+# carried logs/ (72 MB) and yining/ (15 MB), and data/ was copied into the data
+# volume when the volume was first mounted.
+logs
+yining
+background
+data
+*.env
+.claude
